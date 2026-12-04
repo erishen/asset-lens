@@ -203,3 +203,55 @@ class TestReadIndexMovesFromCache:
         fake_pnl.domestic_cache_file.write_text("bad", encoding="utf-8")
         result = fake_pnl.read_index_moves_from_cache()
         assert result == {}
+
+    def test_domestic_cache_real_shape(self, fake_pnl):
+        """domestic_indexes.json 实际结构：以代码为键、字段是英文（name / change_percent）。
+
+        以前只认中文名做键、只读「涨跌幅」，真实文件一条都读不到，指数涨跌项恒为空。
+        """
+        domestic_data = {
+            "指数数据": {
+                "sh000001": {"name": "上证指数", "change_percent": 0.66},
+                "sh000300": {"name": "沪深300指数", "change_percent": -0.42},
+                "sz399006": {"name": "创业板指", "change_percent": 1.1},
+            },
+            "total": 3,
+            "更新时间": "2026-12-04 15:00:00",
+        }
+        fake_pnl.domestic_cache_file.write_text(json.dumps(domestic_data), encoding="utf-8")
+
+        result = fake_pnl.read_index_moves_from_cache()
+
+        assert result["SHComp"] == Decimal("0.66")
+        # 数据源的名字带「指数」后缀，必须仍然命中
+        assert result["HS300"] == Decimal("-0.42")
+        assert result["GEM"] == Decimal("1.1")
+
+    def test_gold_etf_name_with_suffix(self, fake_pnl):
+        """黄金以 ETF 形式出现，名字是「黄金ETF华安」这类带后缀的。"""
+        domestic_data = {
+            "指数数据": {
+                "sh518880": {"name": "黄金ETF华安", "change_percent": 0.95},
+            }
+        }
+        fake_pnl.domestic_cache_file.write_text(json.dumps(domestic_data), encoding="utf-8")
+
+        result = fake_pnl.read_index_moves_from_cache()
+
+        assert result["Gold"] == Decimal("0.95")
+
+    def test_domestic_cache_weekly_real_shape(self, fake_pnl):
+        domestic_data = {
+            "指数数据": {
+                "sh000001": {
+                    "name": "上证指数",
+                    "change_percent": 0.66,
+                    "周期表现": {"周涨跌幅": 2.35},
+                },
+            }
+        }
+        fake_pnl.domestic_cache_file.write_text(json.dumps(domestic_data), encoding="utf-8")
+
+        result = fake_pnl.read_index_moves_from_cache(is_weekly=True)
+
+        assert result["SHComp"] == Decimal("2.35")
