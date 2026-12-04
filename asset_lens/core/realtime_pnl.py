@@ -139,8 +139,13 @@ def adjust_by_risk_level(
 class RealtimePnlEstimator(RealtimePnlConfigMixin):
     def __init__(self) -> None:
         self.cache_path = config.cache_path
-        self.domestic_cache_file = self.cache_path / "market_index_domestic.json"
-        self.foreign_cache_file = self.cache_path / "market_index_foreign.json"
+        # 文件名必须与 enhanced_market_data_fetcher 实际写入的一致：
+        # 国内 domestic_indexes.json（domestic_index_fetcher.fetch_all_domestic_indexes 落盘）、
+        # 海外 foreign_indexes.json（foreign_index_fetcher.fetch_all_foreign_indexes 每天落盘）。
+        # 以前的 market_index_domestic.json / market_index_foreign.json 是早期遗留名字，
+        # 现在已经没有任何代码写入，所以指数涨跌项一直是空的。
+        self.domestic_cache_file = self.cache_path / "domestic_indexes.json"
+        self.foreign_cache_file = self.cache_path / "foreign_indexes.json"
         self.fund_cache_file = self.cache_path / "fund_quotes.json"
         self.stock_cache_file = self.cache_path / "stock_quotes.json"
         self._fund_codes_map: dict[str, str] | None = None  # type: ignore[assignment]

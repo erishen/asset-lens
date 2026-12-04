@@ -96,6 +96,7 @@ class DomesticIndexFetcherMixin:
                 "sh000001": "s_sh000001",
                 "sh000300": "s_sh000300",
                 "sh000905": "s_sh000905",
+                "sh000016": "s_sh000016",
                 "sz399006": "s_sz399006",
                 "sh000688": "s_sh000688",
             }
@@ -155,6 +156,7 @@ class DomesticIndexFetcherMixin:
                 "sh000001": "sh000001",
                 "sh000300": "sh000300",
                 "sh000905": "sh000905",
+                "sh000016": "sh000016",
                 "sz399006": "sz399006",
                 "sh000688": "sh000688",
                 "sh518880": "sh518880",
@@ -255,11 +257,24 @@ class DomesticIndexFetcherMixin:
                 except (ValueError, KeyError, RuntimeError) as e:
                     logger.debug(f"获取 {code} 失败: {e}")
 
-        return {
+        today = datetime.now().strftime("%Y-%m-%d")
+        for record in results.values():
+            record.setdefault("数据日期", today)
+
+        from ..utils.json_cache import write_json_cache
+
+        cache_data = {
             "指数数据": results,
             "total": len(results),
             "更新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+
+        # 以前这里只有 return，没有写盘，cache/domestic_indexes.json 从未生成，
+        # 实时盈亏的国内指数涨跌项和 task-status 的国内指数一行都读不到数据。
+        # 落盘方式与 foreign_index_fetcher.fetch_all_foreign_indexes 一致。
+        write_json_cache(self.domestic_cache_file, cache_data)  # type: ignore[attr-defined]
+
+        return cache_data
 
     def fetch_domestic_indexes_fast(self, key_indexes: list[str] | None = None) -> dict[str, Any]:
         if key_indexes is None:

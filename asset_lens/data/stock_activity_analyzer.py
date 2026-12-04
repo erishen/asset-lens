@@ -88,27 +88,47 @@ class StockActivityAnalyzer:
 
         index_info = INDEX_FUND_MAPPING[index_name]
 
-        data = self._cache.load_file("market_index_domestic.json")
+        # 文件名要和 domestic_index_fetcher.fetch_all_domestic_indexes 真正写的一致。
+        # 以前的 market_index_domestic.json 早已无人写入（最后一份是 2026-06-01），
+        # 于是这里恒返回 None。
+        data = self._cache.load_file("domestic_indexes.json")
         if data is None:
             return None
 
         try:
             index_data = data.get("指数数据", {})
 
+            def _labels(code: str, rec: dict) -> list[str]:
+                """两份缓存结构不同：旧文件以中文名为键、字段是中文（名称/涨跌幅），
+                新文件以代码为键、字段是英文（name/change_percent）。
+                所以把 name、名称、字典键都当标签来匹配，两种都能命中。"""
+                labels = [rec.get("名称"), rec.get("name"), code]
+                return [label for label in labels if isinstance(label, str) and label]
+
+            def _change_of(rec: dict) -> float:
+                """涨跌幅：中文 涨跌幅 优先，回退到新文件的 change_percent。"""
+                value = rec.get("涨跌幅", rec.get("change_percent", 0))
+                try:
+                    return float(value or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            entries = [(code, rec) for code, rec in index_data.items() if isinstance(rec, dict)]
+
             index_change = None
 
             for key in index_info["index_keys"]:
-                for index_name_in_data, idx_data in index_data.items():
-                    if key in index_name_in_data or index_name_in_data in key:
-                        index_change = idx_data.get("涨跌幅", 0)
+                for code, idx_data in entries:
+                    if any(key in label or label in key for label in _labels(code, idx_data)):
+                        index_change = _change_of(idx_data)
                         break
                 if index_change is not None:
                     break
 
             if index_change is None:
-                for index_name_in_data, idx_data in index_data.items():
-                    if index_name in index_name_in_data:
-                        index_change = idx_data.get("涨跌幅", 0)
+                for code, idx_data in entries:
+                    if any(index_name in label for label in _labels(code, idx_data)):
+                        index_change = _change_of(idx_data)
                         break
 
             if index_change is None:

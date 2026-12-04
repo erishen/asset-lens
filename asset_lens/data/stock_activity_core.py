@@ -45,27 +45,27 @@ StockFilterCallable = Callable[[dict[str, Any]], bool]
 INDEX_FUND_MAPPING: dict[str, dict[str, Any]] = {
     "沪深300": {
         "codes": ["sh510300", "sz159919"],
-        "index_keys": ["SHComp", "CSI300"],
+        "index_keys": ["sh000300"],
         "description": "沪深300指数基金",
     },
     "中证500": {
         "codes": ["sh510500", "sz159922"],
-        "index_keys": ["CSI500"],
+        "index_keys": ["sh000905"],
         "description": "中证500指数基金",
     },
     "创业板": {
         "codes": ["sz159915", "sz159948"],
-        "index_keys": ["ChiNext"],
+        "index_keys": ["sz399006"],
         "description": "创业板指数基金",
     },
     "科创50": {
         "codes": ["sh588000", "sh588080"],
-        "index_keys": ["STAR50"],
+        "index_keys": ["sh000688"],
         "description": "科创50指数基金",
     },
     "上证50": {
         "codes": ["sh510050", "sh510100"],
-        "index_keys": ["SSE50"],
+        "index_keys": ["sh000016"],
         "description": "上证50指数基金",
     },
 }

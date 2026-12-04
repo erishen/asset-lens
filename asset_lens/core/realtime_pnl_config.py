@@ -217,8 +217,35 @@ class RealtimePnlConfigMixin:
     def read_index_moves_from_cache(self, is_weekly: bool = False) -> dict[str, Decimal]:
         moves: dict[str, Decimal] = {}
 
-        domestic_data = read_json_cache_dict(self.domestic_cache_file) or {}  # type: ignore[attr-defined]
-        if domestic_data:
+        def _records(payload: dict | None) -> dict[str, dict]:
+            """统一成 {标签: 记录}。两份缓存结构不同：
+            国内 index 以代码为键、字段是英文（name / change_percent）；
+            海外 index 以名称为键、字段是中文（名称 / 涨跌幅）。
+            所以按「名称字段 → name 字段 → 字典键」建一份标签表，两种都能查到。"""
+            items = (payload or {}).get("指数数据") or {}
+            normalized: dict[str, dict] = {}
+            for key, rec in items.items():
+                if not isinstance(rec, dict):
+                    continue
+                for label in (rec.get("名称"), rec.get("name"), key):
+                    if isinstance(label, str) and label and label not in normalized:
+                        normalized[label] = rec
+            return normalized
+
+        def _change(rec: dict, weekly: bool) -> Decimal:
+            """涨跌幅：中文 涨跌幅 优先，回退到国内那边的 change_percent。"""
+            value = rec.get("涨跌幅", rec.get("change_percent", 0))
+            if weekly:
+                weekly_change = (rec.get("周期表现") or {}).get("周涨跌幅", 0)
+                if weekly_change:
+                    value = weekly_change
+            try:
+                return Decimal(str(value if value is not None else 0))
+            except (ArithmeticError, ValueError, TypeError):
+                return Decimal("0")
+
+        domestic_records = _records(read_json_cache_dict(self.domestic_cache_file))  # type: ignore[attr-defined]
+        if domestic_records:
             index_mapping = {
                 "上证指数": "SHComp",
                 "沪深300": "HS300",
@@ -229,15 +256,15 @@ class RealtimePnlConfigMixin:
             }
 
             for cn_name, en_code in index_mapping.items():
-                if cn_name in domestic_data.get("指数数据", {}):
-                    index_data = domestic_data["指数数据"][cn_name]
-                    if is_weekly:
-                        weekly_change = index_data.get("周期表现", {}).get("周涨跌幅", 0)
-                        if weekly_change == 0:
-                            weekly_change = index_data.get("涨跌幅", 0)
-                        moves[en_code] = Decimal(str(weekly_change))
-                    else:
-                        moves[en_code] = Decimal(str(index_data.get("涨跌幅", 0)))
+                record = domestic_records.get(cn_name)
+                if record is None:
+                    # 数据源给的名字可能带前后缀（如「沪深300指数」），退一步做包含匹配
+                    for label, candidate in domestic_records.items():
+                        if cn_name in label:
+                            record = candidate
+                            break
+                if record is not None:
+                    moves[en_code] = _change(record, is_weekly)
 
         foreign_data = read_json_cache_dict(self.foreign_cache_file)  # type: ignore[attr-defined]
         if foreign_data:
@@ -258,29 +285,21 @@ class RealtimePnlConfigMixin:
                 "CAC": "CAC",
             }
 
-            for key, index_data in foreign_data.get("指数数据", {}).items():
+            for label, record in _records(foreign_data).items():
                 for pattern, index_code in foreign_index_mapping.items():
-                    if pattern in key:
-                        if is_weekly:
-                            weekly_change = index_data.get("周期表现", {}).get("周涨跌幅", 0)
-                            if weekly_change == 0:
-                                weekly_change = index_data.get("涨跌幅", 0)
-                            moves[index_code] = Decimal(str(weekly_change))
-                        else:
-                            moves[index_code] = Decimal(str(index_data.get("涨跌幅", 0)))
+                    if pattern in label:
+                        moves[index_code] = _change(record, is_weekly)
                         break
 
-        if "黄金ETF" in domestic_data.get("指数数据", {}):
-            try:
-                gold_data = domestic_data["指数数据"]["黄金ETF"]
-                if is_weekly:
-                    weekly_change = gold_data.get("周期表现", {}).get("周涨跌幅", 0)
-                    if weekly_change == 0:
-                        weekly_change = gold_data.get("涨跌幅", 0)
-                    moves["Gold"] = Decimal(str(weekly_change))
-                else:
-                    moves["Gold"] = Decimal(str(gold_data.get("涨跌幅", 0)))
-            except (ValueError, KeyError, TypeError) as e:
-                logger.warning(f"读取国内黄金数据失败: {e}", exc_info=True)
+        # 国内那份缓存里黄金是以 ETF（sh518880）形式出现的，优先用它的涨跌幅覆盖 Gold。
+        # 数据源给的名字是「黄金ETF华安」这类带后缀的，不能只精确匹配「黄金ETF」。
+        gold_record = domestic_records.get("黄金ETF")
+        if gold_record is None:
+            for label, candidate in domestic_records.items():
+                if "黄金ETF" in label:
+                    gold_record = candidate
+                    break
+        if gold_record is not None:
+            moves["Gold"] = _change(gold_record, is_weekly)
 
         return moves
