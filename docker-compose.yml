@@ -58,8 +58,11 @@ services:
     image: asset-lens:latest
     container_name: asset-lens-scheduler
     depends_on:
+      # 只要 API 容器启动即可：排程只用 ./data ./logs 等卷跑 CLI，不调 API。
+      # 用 service_healthy 会被 asset-lens 探针的偶发 unhealthy 卡住（本机健康检查会抖动），
+      # 导致 scheduler 重建后停在 created 起不来。
       asset-lens:
-        condition: service_healthy
+        condition: service_started
 
     environment:
       - PYTHONUNBUFFERED=1
@@ -67,6 +70,12 @@ services:
       - TZ=Asia/Shanghai
       - DATA_MODE=real
       - REAL_DATA_PATH=ts-demo/data
+      # 单次尝试的 wall-clock 上限与心跳判定窗口；scripts/scheduler_loop.sh 与
+      # scripts/scheduler_health.sh 读同一组变量，改这里两边自动一致。
+      # 900s 的依据：实测正常长跑 632s（11-30）、780s（12-02，含上游 429 限流重试），
+      # 余量 13–42%；再慢就会被 timeout 切断并触发重试。
+      - DAILY_TASK_TIMEOUT=900
+      - SCHEDULER_MAX_IDLE=180
 
     volumes:
       - ./cache:/app/cache
@@ -74,20 +83,36 @@ services:
       - ./logs:/app/logs
       - ./reports:/app/reports
       - ../ts-demo/data:/app/ts-demo/data
+      # 排程循环脚本（墙钟轮询 / 只在成功时写完成标记 / 失败有限重试）
+      - ./scripts:/app/scripts:ro
 
-    # 启动后先跑一次每日任务，此后每 24 小时一次。
-    # 旧配置里的 `data update-market-data` / `report generate` 子命令并不存在，
-    # 改用项目自带的整合命令 run-daily-tasks。
-    command: >
-      sh -c "
-        while true; do
-          echo 'Starting daily update at '$(date)
-          python -m asset_lens run-daily-tasks
-          sleep 86400
-        done
-      "
+    # 每日任务的调度逻辑在 scripts/scheduler_loop.sh（只读挂载到 /app/scripts），
+    # 这里只负责用 sh 起它。脚本要点：
+    #   * 每 60 秒按墙钟（date +%s）对比当天触发时刻，宿主休眠不会让任务越漂越晚；
+    #   * 完成标记 ./logs/.last-daily-run 只在任务 rc=0 时写入 ⇒ 标记 = 当天真的成功跑过；
+    #   * rc≠0 不写标记，失败记到 ./logs/daily-failures.log，并按上限重试
+    #     （默认每天最多 3 次、间隔 ≥900s，达到上限当天放弃，次日重置）；
+    #   * 单次尝试有 wall-clock 上限（DAILY_TASK_TIMEOUT，默认 900s），超时由 timeout 强杀，
+    #     rc=124/137 照普通失败记录并在日志里标 timed_out，不会挂一整晚；
+    #   * 每轮写 ./logs/.scheduler-heartbeat（"<idle|running> <epoch>"），供下面的探针判断进度。
+    # 可覆盖：DAILY_TASK_TIME（默认 22:30）、DAILY_RETRY_MAX、DAILY_RETRY_DELAY、
+    #         DAILY_TASK_POLL、DAILY_TASK_TIMEOUT，其余见脚本头部注释。
+    command: ["sh", "/app/scripts/scheduler_loop.sh"]
 
     restart: unless-stopped
+
+    # 探针读心跳文件，而不是 `kill -0 1`：后者只证明 PID1 还在，循环卡在某次抓取里时
+    # 照样一直报 healthy。判定见 scripts/scheduler_health.sh ——
+    #   idle 超过 SCHEDULER_MAX_IDLE（默认 180s）没刷新 ⇒ unhealthy（循环卡死/脚本挂了）；
+    #   running 超过 DAILY_TASK_TIMEOUT+120s ⇒ unhealthy（timeout 没能收掉任务）。
+    # 每分钟刷新一次心跳，所以循环停摆约 3 分钟就会变 unhealthy，而不是等一整天。
+    # 每日任务是否真的跑成功看：docker logs asset-lens-scheduler 与 ./logs/.last-daily-run。
+    healthcheck:
+      test: ["CMD", "sh", "/app/scripts/scheduler_health.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
 
     logging:
       driver: "json-file"

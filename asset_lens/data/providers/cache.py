@@ -3,9 +3,12 @@ Provider Cache System - 数据源缓存系统
 支持多级缓存策略，减少外部 API 调用
 """
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -389,6 +392,9 @@ class UnifiedCache:
         在数据中注入 _cache_meta 字段用于 TTL 管理，
         但保持与现有 json 格式兼容。
 
+        写入是原子的：先写同目录临时文件，fsync 后 os.replace 覆盖目标文件，
+        进程被强杀时不会留下半截 JSON。
+
         Args:
             filename: 文件名（如 "stock_quotes.json"）
             data: 要缓存的数据
@@ -403,11 +409,26 @@ class UnifiedCache:
             },
             **data,
         }
+        tmp_path: Path | None = None
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=str(file_path.parent), prefix=f".{file_path.name}.", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(cache_data, f, ensure_ascii=False, indent=2)
-        except (OSError, json.JSONDecodeError) as e:
+                f.flush()
+                os.fsync(f.fileno())
+
+            # mkstemp 创建的文件权限是 0600，恢复为常规缓存文件权限
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, file_path)
+            tmp_path = None
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
             logger.warning(f"保存缓存文件失败 {filename}: {e}")
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
 
     def load_file(self, filename: str, max_age: int | None = None) -> dict[str, Any] | None:
         """

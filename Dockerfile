@@ -54,9 +54,15 @@ RUN mkdir -p cache data logs reports config
 
 EXPOSE 8000
 
-# 用项目自带且真实存在的自检命令（旧 compose 写的 `system check` 并不存在）。
-HEALTHCHECK --interval=30s --timeout=10s --retries=3 --start-period=10s \
-    CMD ["python", "-m", "asset_lens", "check"]
+# 镜像里刻意不声明 HEALTHCHECK：各服务该用什么探针差异太大，写死在镜像里只会变成陷阱。
+# 这里曾经是 `python -m asset_lens check`（10s 超时），但该命令实测要 11–100 秒
+# （要 import 18 个 CLI 命令模块并抓行情），任何没自己覆盖的服务都会被判 unhealthy ——
+# asset-lens-scheduler 就这样一直显示 unhealthy，而它日志里检查其实是全部通过的。
+# 现在由 compose 按服务声明：
+#   - asset-lens（Web API）：请求 http://127.0.0.1:8000/health
+#   - scheduler（排程守护）：`sh /app/scripts/scheduler_health.sh`（读心跳文件判断循环是否推进），
+#     任务成败看日志
+# 新增服务时请自己补 healthcheck，或明确接受没有探针。
 
 # 默认保活并启动 Web API；跑 CLI 请用：
 #   docker compose run --rm asset-lens python -m asset_lens --help

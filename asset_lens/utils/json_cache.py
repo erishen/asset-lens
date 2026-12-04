@@ -6,8 +6,11 @@ JSON 文件缓存工具 - 统一的 JSON 文件读写入口
 重复实现 json.load/json.dump + open + 错误处理 的模式。
 """
 
+import contextlib
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +47,11 @@ def read_json_cache(file_path: Path) -> dict[str, Any] | list[Any] | None:
 
 
 def write_json_cache(file_path: Path, data: dict[str, Any] | list[Any], ensure_dir: bool = True) -> bool:
-    """将数据写入 JSON 缓存文件
+    """将数据写入 JSON 缓存文件（原子写入）
+
+    先写到同目录的临时文件，fsync 后再用 os.replace 覆盖目标文件。
+    进程被强杀（如任务超时 timeout）时，目标文件要么是旧内容，
+    要么是完整的新内容，不会留下半截 JSON。
 
     Args:
         file_path: 缓存文件路径
@@ -54,12 +61,23 @@ def write_json_cache(file_path: Path, data: dict[str, Any] | list[Any], ensure_d
     Returns:
         写入是否成功
     """
+    file_path = Path(file_path)
+    tmp_path: Path | None = None
     try:
         if ensure_dir:
             file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(file_path, "w", encoding="utf-8") as f:
+        fd, tmp_name = tempfile.mkstemp(dir=str(file_path.parent), prefix=f".{file_path.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+
+        # mkstemp 创建的文件权限是 0600，恢复为常规缓存文件权限
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, file_path)
+        tmp_path = None
 
         return True
     except OSError as e:
@@ -68,6 +86,10 @@ def write_json_cache(file_path: Path, data: dict[str, Any] | list[Any], ensure_d
     except (TypeError, ValueError) as e:
         logger.warning(f"缓存数据序列化失败 {file_path}: {e}")
         return False
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
 
 
 def read_json_cache_dict(file_path: Path) -> dict[str, Any] | None:

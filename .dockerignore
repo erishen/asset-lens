@@ -41,6 +41,13 @@ htmlcov/
 # Linting
 .ruff_cache/
 
+# Tool caches / indexes（本机 .mypy_cache 280M、.gitnexus 60M，进上下文会把 tar 拖到超时）
+.gitnexus/
+
+# 前端产物（192M）：Dockerfile 只 COPY pyproject.toml/uv.lock/README.md 和 asset_lens，
+# web-react 从不进镜像，留着只会拖慢上下文传输。
+web-react/
+
 # Build
 build/
 dist/

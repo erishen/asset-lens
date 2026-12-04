@@ -121,12 +121,19 @@ def register_monitor_commands(cli: click.Group) -> None:
         if results["failed"] == 0:
             click.echo("\n✅ 每日任务完成！")
         else:
-            click.echo("\n⚠️ 部分任务失败，请检查日志")
+            # 有任务失败就以非零码退出：排程脚本靠 rc 判断当天算不算完成，
+            # 以前这里恒退 0，导致 `daily update finished rc=0` 这行日志毫无意义。
+            click.echo(
+                f"\n❌ 每日任务失败 {results['failed']} 项（成功 {results['success']} / 跳过 {results['skipped']}）"
+            )
+            click.echo("   退出码 1；排程容器不会写当天完成标记，会按上限重试")
+            raise SystemExit(1)
 
     @cli.command()
     def task_status():
         """显示任务状态（缓存数据时效性）"""
-        from datetime import datetime
+        import json
+        from datetime import date, datetime
 
         from asset_lens.config import config
 
@@ -135,37 +142,98 @@ def register_monitor_commands(cli: click.Group) -> None:
 
         cache_dir = config.cache_path
 
-        cache_files = [
-            ("国内指数", "market_index_domestic.json"),
-            ("海外指数", "market_index_foreign.json"),
-            ("基金净值", "fund_quotes.json"),
-            ("股票行情", "stock_quotes.json"),
-            ("市场股票", "market_stocks.json"),
+        # 文件名必须和各 fetcher 真正写入的一致：
+        #   指数 —— enhanced_market_data_fetcher.domestic_cache_file / foreign_cache_file
+        #           （分别落盘在 domestic_index_fetcher / foreign_index_fetcher 的
+        #            fetch_all_*_indexes 末尾）；
+        #   其余 —— providers/cache.py 的 save_file(filename, ...)。
+        # 以前这里查的是 market_index_domestic.json / market_index_foreign.json，
+        # 那是早期遗留的文件名，早已无人写入，所以状态永远显示「过期」，
+        # 和当天数据到底更新没更新无关。
+        date_keys = ("数据日期", "nav_date", "update_time", "date", "日期")
+        sources = [
+            ("国内指数", "domestic_indexes.json", "更新时间"),
+            ("海外指数", "foreign_indexes.json", "更新时间"),
+            ("基金净值", "fund_quotes.json", "update_time"),
+            ("股票行情", "stock_quotes.json", "update_time"),
+            ("市场股票", "market_stocks.json", "update_time"),
         ]
 
-        click.echo("\n📁 缓存文件状态:")
+        def _parse_date(raw) -> date | None:
+            """接受 'YYYY-MM-DD[ HH:MM[:SS]]'，解析不出返回 None。"""
+            if not isinstance(raw, str):
+                return None
+            text = raw.strip()[:19]
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(text, fmt).date()
+                except ValueError:
+                    continue
+            return None
+
+        def _collect(node, key: str, found: list, depth: int = 0) -> None:
+            """递归收集 key 字段的日期：各家 JSON 层级不同，不硬编码路径。"""
+            if depth > 4:
+                return
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k == key:
+                        parsed = _parse_date(v)
+                        if parsed:
+                            found.append(parsed)
+                    elif isinstance(v, dict | list):
+                        _collect(v, key, found, depth + 1)
+            elif isinstance(node, list):
+                for item in node:
+                    _collect(item, key, found, depth + 1)
+
+        click.echo("\n📁 缓存文件状态（按数据自带日期判断）:")
         all_fresh = True
+        today = date.today()
 
-        for name, filename in cache_files:
+        for name, filename, stamp_key in sources:
             filepath = cache_dir / filename
-            if filepath.exists():
-                mtime = datetime.fromtimestamp(filepath.stat().st_mtime)
-                age_hours = (datetime.now() - mtime).total_seconds() / 3600
-                age_str = f"{age_hours:.1f}小时前" if age_hours < 24 else f"{age_hours / 24:.1f}天前"
-
-                if age_hours < 1:
-                    status = "✅ 新鲜"
-                elif age_hours < 24:
-                    status = "⚠️ 较旧"
-                    all_fresh = False
-                else:
-                    status = "❌ 过期"
-                    all_fresh = False
-
-                click.echo(f"  {name}: {status} (更新于 {age_str})")
-            else:
-                click.echo(f"  {name}: ❌ 不存在")
+            if not filepath.exists():
+                click.echo(f"  {name}: ❌ 文件不存在 cache/{filename}")
                 all_fresh = False
+                continue
+
+            written = datetime.fromtimestamp(filepath.stat().st_mtime)
+            try:
+                with open(filepath, encoding="utf-8") as f:
+                    payload = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                click.echo(f"  {name}: ❌ 无法读取 cache/{filename}: {exc}")
+                all_fresh = False
+                continue
+
+            # 业务日期优先用记录自带字段；都没有时退回顶层写入时间，再退回文件时间。
+            found: list = []
+            for key in date_keys:
+                _collect(payload, key, found)
+            note = "数据日期"
+            if not found:
+                fallback = payload.get(stamp_key) if isinstance(payload, dict) else None
+                parsed = _parse_date(fallback)
+                if parsed is None:
+                    parsed = written.date()
+                    note = "文件时间（无数据日期）"
+                found = [parsed]
+
+            newest, oldest = max(found), min(found)
+            age_days = (today - newest).days
+            span = f"{oldest}~{newest}" if oldest != newest else str(newest)
+
+            if age_days <= 0:
+                status = "✅ 新鲜"
+            elif age_days == 1:
+                # 正常滞后一天：净值本身就是 T-1，周末看到的是上一个交易日
+                status = "🕐 滞后 1 天"
+            else:
+                status = f"❌ 过期 {age_days} 天"
+                all_fresh = False
+
+            click.echo(f"  {name}: {status}（{note} {span}，文件写入 {written:%m-%d %H:%M}）")
 
         click.echo("\n📈 建议操作:")
         if all_fresh:
