@@ -26,8 +26,15 @@ jobs:
       with:
         enable-cache: true
 
+    # uv records the index it resolved from in uv.lock (both source.registry and
+    # artifact URLs), so a working copy that ran `uv sync` behind a regional mirror
+    # bakes that mirror into the lock and nobody notices. Fail loudly instead, and
+    # install frozen so CI never re-resolves the lockfile.
+    - name: Verify lockfile is in sync
+      run: uv lock --check
+
     - name: Install dependencies
-      run: uv sync --extra dev
+      run: uv sync --frozen --extra dev
 
     - name: Lint with ruff
       run: |
@@ -88,7 +95,7 @@ jobs:
         enable-cache: true
 
     - name: Install dependencies
-      run: uv sync --extra dev
+      run: uv sync --frozen --extra dev
 
     - name: Security check
       run: uv run safety check || true
