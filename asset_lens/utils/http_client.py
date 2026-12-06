@@ -213,12 +213,19 @@ class HTTPClient:
         logger.error(f"HTTP 错误: {error}")
         return False
 
-    def _handle_rate_limit(self, error: Exception, attempt: int) -> bool:
-        """处理限流错误"""
+    def _handle_rate_limit(self, error: Exception, attempt: int) -> float:
+        """处理限流错误
+
+        只算出该等多久（限流用 5s 作为退避基数），真正的 sleep 由 _request 统一做一次：
+        以前这里先睡一遍、_request 拿到 True 后又按自己的 backoff 再睡一遍，
+        每次重试都双倍等待（还带抖动），最后一次重试后也白睡一次。
+        """
         wait_time = self._calculate_backoff(attempt, base_delay=5.0)
-        logger.warning(f"触发限流，等待 {wait_time:.1f} 秒后重试")
-        time.sleep(wait_time)
-        return attempt < self.max_retries - 1
+        if attempt < self.max_retries - 1:
+            logger.warning(f"触发限流 (attempt {attempt + 1}/{self.max_retries})，等待 {wait_time:.1f} 秒后重试")
+        else:
+            logger.warning(f"触发限流 (attempt {attempt + 1}/{self.max_retries})，已达重试上限")
+        return wait_time
 
     def _handle_server_error(self, error: Exception, attempt: int) -> bool:
         """处理服务器错误"""
@@ -289,13 +296,22 @@ class HTTPClient:
                     self.adaptive_timeout.on_failure(error_type)
 
                 handler = self._error_handlers.get(error_type)
-                should_retry = handler(e, attempt) if handler else False
+                decision = handler(e, attempt) if handler else False
 
-                if should_retry:
-                    backoff = self._calculate_backoff(attempt)
-                    time.sleep(backoff)
+                # 处理器只决定「要不要重试」，限流会额外给出这次该等多久；
+                # 退避的 sleep 统一在这里做一次，避免处理器和这里各睡一遍。
+                if isinstance(decision, bool):
+                    if not decision:
+                        break
+                    wait_time = self._calculate_backoff(attempt)
                 else:
+                    wait_time = float(decision)
+
+                # 最后一次尝试后没有下一轮，不再空睡。
+                if attempt >= self.max_retries - 1:
                     break
+
+                time.sleep(wait_time)
 
         self.stats.failed_requests += 1
         return None
