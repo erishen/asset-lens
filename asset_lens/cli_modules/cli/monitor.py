@@ -3,7 +3,73 @@ Monitor CLI commands for asset-lens.
 监控命令模块 - 包含 run-daily-tasks, task-status, market-environment, personal-data
 """
 
+import json
+import time
+
 import click
+
+
+class _StageTimings:
+    """每日任务的分阶段计时，每步结束就落盘，用来定位卡住的是哪个数据源。
+
+    写入 logs/daily-timings.json（覆盖式，只保留最近一次运行）。
+    任务被排程的 timeout 强杀时，文件里 status=in_progress、current_stage 就是
+    最后开始的那一步，不会因为没跑到结尾而什么都没有。
+    """
+
+    def __init__(self, path, started) -> None:
+        self.path = path
+        self.started = started
+        self.stages: list[dict] = []
+        self.current_stage: str | None = None
+        self._run_started = time.monotonic()
+        self._stage_started = 0.0
+        self._write_failed = False
+
+    def begin(self, stage: str) -> None:
+        """标记某一步开始（含网络拉取，卡在这里就会留在文件里）"""
+        self.current_stage = stage
+        self._stage_started = time.monotonic()
+        self._flush("in_progress")
+
+    def end(self, status: str = "ok") -> None:
+        """标记当前这一步结束，记录耗时；没有进行中的步骤时什么也不做"""
+        if self.current_stage is None:
+            return
+
+        seconds = time.monotonic() - self._stage_started
+        self.stages.append(
+            {"stage": self.current_stage, "status": status, "seconds": round(seconds, 1)}
+        )
+        click.echo(f"   ⏱️ {self.current_stage} 耗时 {seconds:.1f}s（{status}）")
+        self.current_stage = None
+        self._flush("in_progress")
+
+    def finish(self, status: str) -> None:
+        """标记整次运行结束并落盘最终状态"""
+        self.current_stage = None
+        self._flush(status)
+
+    def _flush(self, status: str) -> None:
+        payload = {
+            "date": self.started.strftime("%Y-%m-%d"),
+            "started_at": self.started.strftime("%Y-%m-%d %H:%M:%S"),
+            "status": status,
+            "current_stage": self.current_stage,
+            "elapsed_seconds": round(time.monotonic() - self._run_started, 1),
+            "stages": self.stages,
+        }
+
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError as e:
+            # 写不了状态不能影响任务本身；只提示一次，避免每步都刷屏
+            if not self._write_failed:
+                self._write_failed = True
+                click.echo(f"   ⚠️ 阶段计时状态写入失败（不影响任务）: {e}", err=True)
 
 
 def register_monitor_commands(cli: click.Group) -> None:
@@ -17,6 +83,7 @@ def register_monitor_commands(cli: click.Group) -> None:
         from datetime import datetime
 
         from asset_lens.cli_modules.cli.helpers import setup_data_mode
+        from asset_lens.config import config
 
         setup_data_mode(data_mode)
 
@@ -25,25 +92,55 @@ def register_monitor_commands(cli: click.Group) -> None:
         click.echo("=" * 60)
         click.echo(f"开始时间: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
+        timings = _StageTimings(config.project_root / "logs" / "daily-timings.json", start_time)
+        timings_path_display = "logs/daily-timings.json"
+
         results = {"success": 0, "failed": 0, "skipped": 0}
 
         click.echo("\n1️⃣ 更新市场指数数据...")
         try:
             from asset_lens.data.enhanced_market_data_fetcher import enhanced_market_data_fetcher
 
+            timings.begin("国内指数")
             domestic = enhanced_market_data_fetcher.fetch_all_domestic_indexes()
-            foreign = enhanced_market_data_fetcher.fetch_all_foreign_indexes()
             domestic_data = (domestic or {}).get("指数数据", {})
-            foreign_data = (foreign or {}).get("指数数据", {})
             domestic_ok = bool(domestic_data)
+            timings.end("ok" if domestic_ok else "failed")
+
+            timings.begin("海外指数")
+            foreign = enhanced_market_data_fetcher.fetch_all_foreign_indexes()
+            foreign_data = (foreign or {}).get("指数数据", {})
             foreign_ok = bool(foreign_data)
+            timings.end("ok" if foreign_ok else "failed")
+
             if domestic_ok or foreign_ok:
-                click.echo(f"   ✅ 市场指数数据更新成功 (国内: {len(domestic_data)}个, 海外: {len(foreign_data)}个)")
+                # 国内指数部分成功时会把缺失的用上一份数据补上，这里把缺哪几个直接说出来，
+                # 不然日志里只有「国内: 7个」，看不出当天有抓取失败。
+                missing_codes = (domestic or {}).get("缺失指数") or []
+                missing_names = (domestic or {}).get("缺失指数名称") or {}
+                missing_note = ""
+                if missing_codes:
+                    missing_note = "，国内缺 {} 个: {}".format(
+                        len(missing_codes),
+                        "、".join(f"{missing_names.get(c, c)}({c})" for c in missing_codes),
+                    )
+                # 海外指数同理：部分成功时缺失的已沿用上一份数据，缺哪几个直接报出来。
+                foreign_missing = (foreign or {}).get("缺失指数") or []
+                foreign_missing_names = (foreign or {}).get("缺失指数名称") or {}
+                if foreign_missing:
+                    missing_note += "，海外缺 {} 个: {}".format(
+                        len(foreign_missing),
+                        "、".join(f"{foreign_missing_names.get(c, c)}({c})" for c in foreign_missing),
+                    )
+                click.echo(
+                    f"   ✅ 市场指数数据更新成功 (国内: {len(domestic_data)}个, 海外: {len(foreign_data)}个){missing_note}"
+                )
                 results["success"] += 1
             else:
                 click.echo("   ⚠️ 市场指数数据更新失败")
                 results["failed"] += 1
         except Exception as e:
+            timings.end("error")
             click.echo(f"   ❌ 市场指数数据更新失败: {e}")
             results["failed"] += 1
 
@@ -51,7 +148,9 @@ def register_monitor_commands(cli: click.Group) -> None:
         try:
             from asset_lens.data.fund_fetcher import fetch_portfolio_fund_quotes
 
+            timings.begin("基金净值")
             result = fetch_portfolio_fund_quotes()
+            timings.end("error" if result is None else ("ok" if result.get("data") else "空"))
             if result and result.get("data"):
                 click.echo(f"   ✅ 成功更新 {len(result['data'])} 只基金净值")
                 results["success"] += 1
@@ -59,6 +158,7 @@ def register_monitor_commands(cli: click.Group) -> None:
                 click.echo("   ⚠️ 未获取到基金净值数据")
                 results["skipped"] += 1
         except Exception as e:
+            timings.end("error")
             click.echo(f"   ❌ 基金净值更新失败: {e}")
             results["failed"] += 1
 
@@ -69,7 +169,9 @@ def register_monitor_commands(cli: click.Group) -> None:
             stock_codes_map = stock_fetcher._load_stock_codes_config()
             stock_codes = list(set(stock_codes_map.values()))
             if stock_codes:
+                timings.begin("股票行情")
                 result = stock_fetcher.fetch_multiple_stocks(stock_codes)
+                timings.end("ok" if result and result.get("data") else "空")
                 if result and result.get("data"):
                     click.echo(f"   ✅ 成功更新 {len(result['data'])} 只股票行情")
                     results["success"] += 1
@@ -80,6 +182,7 @@ def register_monitor_commands(cli: click.Group) -> None:
                 click.echo("   ℹ️ 没有配置股票代码，跳过")
                 results["skipped"] += 1
         except Exception as e:
+            timings.end("error")
             click.echo(f"   ❌ 股票行情更新失败: {e}")
             results["failed"] += 1
 
@@ -87,10 +190,10 @@ def register_monitor_commands(cli: click.Group) -> None:
             click.echo("\n4️⃣ 生成投资报告...")
             try:
                 from asset_lens.cli_modules.cli.helpers import get_hkd_rate, get_usd_rate, load_products
-                from asset_lens.config import config
                 from asset_lens.data.models import Portfolio
                 from asset_lens.report.analyzer import report_generator
 
+                timings.begin("投资报告")
                 products = load_products()
                 usd_rate = get_usd_rate()
                 hkd_rate = get_hkd_rate()
@@ -98,9 +201,11 @@ def register_monitor_commands(cli: click.Group) -> None:
                 report = report_generator.generate_analysis_report(portfolio)
                 report_generator.print_console_report(report)
                 report_generator.save_json_report(report, config.output_path)
+                timings.end("ok")
                 click.echo("   ✅ 投资报告生成成功")
                 results["success"] += 1
             except Exception as e:
+                timings.end("error")
                 click.echo(f"   ❌ 报告生成失败: {e}")
                 results["failed"] += 1
         else:
@@ -118,6 +223,9 @@ def register_monitor_commands(cli: click.Group) -> None:
         click.echo(f"   ⏱️ 耗时: {duration:.1f} 秒")
         click.echo(f"   🕐 结束时间: {end_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
+        timings.finish("ok" if results["failed"] == 0 else "failed")
+        click.echo(f"   📝 分阶段耗时已写入: {timings_path_display}")
+
         if results["failed"] == 0:
             click.echo("\n✅ 每日任务完成！")
         else:
@@ -128,6 +236,54 @@ def register_monitor_commands(cli: click.Group) -> None:
             )
             click.echo("   退出码 1；排程容器不会写当天完成标记，会按上限重试")
             raise SystemExit(1)
+
+    @cli.command("update-foreign-indexes")
+    @click.option("--data-mode", type=click.Choice(["sample", "real"]), help="数据模式")
+    def update_foreign_indexes(data_mode: str | None):
+        """只刷新海外指数缓存（美股收盘后补抓一次，不必等每日任务那一轮）
+
+        每日任务 22:30（北京时间）= 美东 09:30，正好是美股开盘那一刻，所以那一轮能拿到的
+        最新收盘永远是「前一交易日」。这个命令单独放在美股收盘（美东 16:00 ≈ 北京 04:00–05:00）
+        之后跑，当天早上就能把上一个美东交易日的收盘落盘。
+        """
+        from asset_lens.cli_modules.cli.helpers import setup_data_mode
+        from asset_lens.data.enhanced_market_data_fetcher import enhanced_market_data_fetcher
+
+        setup_data_mode(data_mode)
+
+        click.echo("\n🌍 更新海外指数")
+        click.echo("=" * 60)
+
+        result = enhanced_market_data_fetcher.fetch_all_foreign_indexes()
+        data = (result or {}).get("指数数据", {})
+
+        if not data:
+            # 一个都没抓到：fetcher 不会覆盖盘上原有缓存，这里只负责让排程看到失败码。
+            click.echo("   ❌ 海外指数全部抓取失败，保留原有缓存未覆盖", err=True)
+            raise SystemExit(1)
+
+        for name, record in data.items():
+            click.echo(
+                "   {} {} 数据日期 {}（{}）".format(
+                    name,
+                    record.get("最新价"),
+                    record.get("数据日期"),
+                    record.get("数据来源"),
+                )
+            )
+
+        missing = (result or {}).get("缺失指数") or []
+        if missing:
+            names = (result or {}).get("缺失指数名称") or {}
+            click.echo(
+                "   ⚠️ 抓取状态: {}，缺失 {} 个: {}（已沿用上次数据）".format(
+                    (result or {}).get("抓取状态"),
+                    len(missing),
+                    "、".join(f"{names.get(c, c)}({c})" for c in missing),
+                )
+            )
+        else:
+            click.echo(f"   ✅ 抓取状态: {(result or {}).get('抓取状态')}")
 
     @cli.command()
     def task_status():
@@ -233,7 +389,19 @@ def register_monitor_commands(cli: click.Group) -> None:
                 status = f"❌ 过期 {age_days} 天"
                 all_fresh = False
 
-            click.echo(f"  {name}: {status}（{note} {span}，文件写入 {written:%m-%d %H:%M}）")
+            # 国内指数部分抓取时，缺失的指数已用上一份数据补上，但内容是旧的：
+            # 这里直接把缺哪几个列出来，避免「新鲜」掩盖掉某几个指数没更新。
+            missing_codes = payload.get("缺失指数") if isinstance(payload, dict) else None
+            missing_note = ""
+            if isinstance(missing_codes, list) and missing_codes:
+                missing_names = payload.get("缺失指数名称") or {}
+                missing_note = "，缺 {} 个: {}".format(
+                    len(missing_codes),
+                    "、".join(f"{missing_names.get(c, c)}({c})" for c in missing_codes),
+                )
+                all_fresh = False
+
+            click.echo(f"  {name}: {status}（{note} {span}，文件写入 {written:%m-%d %H:%M}）{missing_note}")
 
         click.echo("\n📈 建议操作:")
         if all_fresh:

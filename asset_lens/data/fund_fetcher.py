@@ -7,8 +7,10 @@ Fund data fetcher for asset-lens.
 - 文档: https://akshare.akfamily.xyz
 """
 
+import difflib
 import json
 import logging
+import re
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -20,6 +22,29 @@ from ..utils.http_client import get_session_without_proxy
 from .fetchers.base import FetcherCacheMixin
 
 logger = logging.getLogger(__name__)
+
+
+_SHARE_CLASS_PATTERN = re.compile(r"^(.+?)([ABCDEHITY])$")
+_FUND_NAME_NOISE_PATTERN = re.compile(r"\(QDII-LOF\)|QDII-LOF|QDII|LOF")
+_FUND_NAME_PUNCT_PATTERN = re.compile(r"[\s\-_·,，、()]")
+
+
+def _normalize_fund_name(name: str) -> tuple[str, str]:
+    """
+    归一化基金名称，返回 (去掉份额类别的主名, 份额类别)
+
+    只消掉纯书写差异：全角括号、QDII/LOF 标记、空格标点、“…型证券投资基金”后缀、
+    份额类别后缀。措辞不同（“政金债”/“政策性金融债”、“ETF联接”/“ETF发起联接”）
+    不属于书写差异，仍需写进 config/fund_stock_codes.json。
+    """
+    s = str(name).strip().replace("（", "(").replace("）", ")")
+    s = _FUND_NAME_NOISE_PATTERN.sub("", s)
+    s = _FUND_NAME_PUNCT_PATTERN.sub("", s)
+    s = s.replace("型证券投资基金", "").replace("证券投资基金", "")
+    m = _SHARE_CLASS_PATTERN.match(s)
+    if m:
+        return m.group(1), m.group(2)
+    return s, ""
 
 
 @contextmanager
@@ -51,12 +76,25 @@ def timeout_context(seconds: int, message: str = "操作超时"):
 
 
 class FundDataFetcher(FetcherCacheMixin):
+    # 全量基金列表（fund_open_fund_daily_em）单次约 29s、吃满 CPU，
+    # 一次任务里会被搜索多次，因此按进程缓存；失败后短暂冷却，避免重复重试拖死任务。
+    _DAILY_TABLE_TTL = 3600
+    _DAILY_TABLE_FAIL_COOLDOWN = 120
+
     def __init__(self, cache_path: Path | None = None):
         self._init_cache(
             cache_path or config.cache_path,
             default_ttl=3600,
         )
         self._fund_codes_map: dict[str, str] | None = None
+        self._daily_fund_table: Any | None = None
+        self._daily_fund_table_ts: float = 0.0
+        self._daily_fund_table_failed_ts: float = 0.0
+        self._fund_name_index: dict[str, list[tuple[str, str]]] | None = None
+
+    # 未命中时打印的近似候选，只作人工补配置的提示，不参与匹配
+    _SUGGEST_CUTOFF = 0.70
+    _SUGGEST_LIMIT = 3
 
     @property
     def fund_cache_file(self) -> Path:
@@ -280,12 +318,41 @@ class FundDataFetcher(FetcherCacheMixin):
             logger.error(f"获取基金历史净值失败 {fund_code}: {e}")
             return None
 
-    def fetch_multiple_funds(self, fund_codes: list[str]) -> dict[str, Any]:
+    def fund_short_names(self, fund_codes: list[str]) -> dict[str, str]:
+        """
+        代码 -> 官方基金简称
+
+        和名称索引用的是同一张全表、同一个进程内缓存：匹配阶段通常已经拉过，
+        这里几乎不额外耗时；表拉不到时返回空字典，由调用方回退成配置里的产品名。
+
+        Args:
+            fund_codes: 基金代码列表
+
+        Returns:
+            基金代码到基金简称的映射
+        """
+        df = self._get_daily_fund_table()
+        if df is None or not fund_codes:
+            return {}
+
+        wanted = set(fund_codes)
+        return {
+            code: fund_name
+            for code, fund_name in zip(
+                df["基金代码"].astype(str), df["基金简称"].astype(str)
+            )
+            if code in wanted
+        }
+
+    def fetch_multiple_funds(
+        self, fund_codes: list[str], code_names: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         """
         批量获取基金净值
 
         Args:
             fund_codes: 基金代码列表
+            code_names: 可选的 代码 -> 基金简称 映射，用于把记录里的 name 写成可读名称
 
         Returns:
             基金净值数据字典
@@ -298,6 +365,8 @@ class FundDataFetcher(FetcherCacheMixin):
             data = self.fetch_fund_quote_akshare(code)
 
             if data:
+                if code_names and code_names.get(code):
+                    data["name"] = code_names[code]
                 results[code] = data
                 logger.info(f"   {data['name']}: {data['change_percent']:+.2f}%")
             else:
@@ -321,6 +390,110 @@ class FundDataFetcher(FetcherCacheMixin):
             return data
         return {}
 
+    def _get_daily_fund_table(self) -> Any | None:
+        """
+        获取全量开放式基金列表（进程内缓存）
+
+        AkShare 的 fund_open_fund_daily_em 单次约 29s 且无缓存，
+        基金代码匹配（名称索引）和 search_fund 都要用这张全表，
+        所以这里把全表缓存在进程内，一次任务只拉一次。
+
+        Returns:
+            pandas.DataFrame 或 None（拉取失败）
+        """
+        now = time.monotonic()
+
+        if self._daily_fund_table is not None and now - self._daily_fund_table_ts < self._DAILY_TABLE_TTL:
+            return self._daily_fund_table
+
+        if self._daily_fund_table_failed_ts and now - self._daily_fund_table_failed_ts < self._DAILY_TABLE_FAIL_COOLDOWN:
+            logger.debug("全量基金列表刚拉取失败，冷却中，跳过重试")
+            return None
+
+        start = time.time()
+        try:
+            df = self.akshare.fund_open_fund_daily_em()
+        except Exception as e:
+            self._daily_fund_table_failed_ts = now
+            logger.warning(f"拉取全量基金列表失败: {e}")
+            return None
+
+        if df is None or getattr(df, "empty", True):
+            self._daily_fund_table_failed_ts = now
+            return None
+
+        self._daily_fund_table = df
+        self._daily_fund_table_ts = now
+        self._daily_fund_table_failed_ts = 0.0
+        logger.info(f"全量基金列表已缓存: {len(df)} 条，耗时 {time.time() - start:.1f}s")
+        return df
+
+    def _get_fund_name_index(self) -> dict[str, list[tuple[str, str]]] | None:
+        """归一化基金主名 -> [(基金简称, 代码)]，首次调用时基于全表构建"""
+        if self._fund_name_index is not None:
+            return self._fund_name_index
+
+        df = self._get_daily_fund_table()
+        if df is None:
+            return None
+
+        index: dict[str, list[tuple[str, str]]] = {}
+        names = df["基金简称"].astype(str).tolist()
+        codes = df["基金代码"].astype(str).tolist()
+        for fund_name, code in zip(names, codes):
+            index.setdefault(_normalize_fund_name(fund_name)[0], []).append((fund_name, code))
+
+        self._fund_name_index = index
+        return index
+
+    def resolve_fund_code(self, product_name: str) -> tuple[str, str] | None:
+        """
+        为一个产品名找基金代码（只查进程内缓存的基金全表，不联网、不猜）
+
+        只接受归一化后完全同名的基金简称：优先同份额类别，其次全表唯一。
+        名称措辞不同的一律不自动匹配，只打印近似候选，由人工写进
+        config/fund_stock_codes.json 固定下来。
+
+        Returns:
+            (基金代码, 基金简称) 或 None
+        """
+        index = self._get_fund_name_index()
+        if index is None:
+            return None
+
+        base, share_class = _normalize_fund_name(product_name)
+        if not base:
+            return None
+
+        same = index.get(base)
+        if same:
+            if share_class:
+                for fund_name, code in same:
+                    if _normalize_fund_name(fund_name)[1] == share_class:
+                        return code, fund_name
+            if len(same) == 1:
+                return same[0][1], same[0][0]
+
+        self._log_close_fund_names(base, product_name)
+        return None
+
+    def _log_close_fund_names(self, base: str, product_name: str) -> None:
+        """未命中时打印最接近的基金简称，便于人工补配置（不参与匹配）"""
+        if not base or not self._fund_name_index:
+            return
+
+        close = difflib.get_close_matches(
+            base,
+            list(self._fund_name_index),
+            n=self._SUGGEST_LIMIT,
+            cutoff=self._SUGGEST_CUTOFF,
+        )
+        if not close:
+            return
+
+        hints = "、".join(f"{self._fund_name_index[c][0][0]}({self._fund_name_index[c][0][1]})" for c in close)
+        logger.info(f"   未匹配 {product_name}，近似候选: {hints}")
+
     def search_fund(self, keyword: str) -> list[dict[str, Any]]:
         """
         搜索基金
@@ -332,14 +505,15 @@ class FundDataFetcher(FetcherCacheMixin):
             基金列表
         """
         try:
-            # 使用 AkShare 的基金搜索接口
-            df = self.akshare.fund_open_fund_daily_em()
+            # 使用 AkShare 的基金搜索接口（全表按进程缓存）
+            df = self._get_daily_fund_table()
 
             if df is None or df.empty:
                 return []
 
             # 搜索匹配的基金
-            mask = df["基金简称"].str.contains(keyword, na=False)
+            # 按字面量匹配：产品名常带括号/加号等正则元字符，用正则会把整类产品漏掉甚至抛错
+            mask = df["基金简称"].str.contains(keyword, na=False, regex=False)
             matched = df[mask]
 
             result = []
@@ -429,21 +603,14 @@ def auto_match_fund_codes(product_names: list[str]) -> dict[str, str | None]:
         if name in result:
             continue
 
-        funds = fund_fetcher.search_fund(name)
+        resolved = fund_fetcher.resolve_fund_code(name)
 
-        if funds:
-            for fund in funds:
-                fund_name = fund.get("name", "")
-                if name in fund_name or fund_name in name:
-                    result[name] = str(fund.get("code", ""))
-                    break
-
-            if name not in result:
-                result[name] = str(funds[0].get("code", ""))
+        if resolved:
+            code, fund_name = resolved
+            logger.info(f"   匹配 {name} -> {fund_name}({code})")
+            result[name] = code
         else:
             result[name] = None
-
-        time.sleep(0.1)
 
     return result
 
@@ -479,10 +646,12 @@ def fetch_portfolio_fund_quotes() -> dict[str, Any]:
 
     matched_codes = []
     unmatched_names = []
+    product_names_by_code: dict[str, str] = {}
 
     for name, code in fund_codes_map.items():
         if code:
             matched_codes.append(code)
+            product_names_by_code.setdefault(code, name)
             logger.info(f"   {name} -> {code}")
         else:
             unmatched_names.append(name)
@@ -497,5 +666,8 @@ def fetch_portfolio_fund_quotes() -> dict[str, Any]:
         logger.info(" 没有匹配到任何基金代码")
         return {}
 
+    # name 字段写官方基金简称；全表里查不到的代码回退成配置里的产品名
+    code_names = {**product_names_by_code, **fund_fetcher.fund_short_names(matched_codes)}
+
     logger.info(f" 正在获取 {len(matched_codes)} 只基金的净值...")
-    return fund_fetcher.fetch_multiple_funds(matched_codes)
+    return fund_fetcher.fetch_multiple_funds(matched_codes, code_names)

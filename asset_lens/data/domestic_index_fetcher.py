@@ -261,13 +261,62 @@ class DomesticIndexFetcherMixin:
         for record in results.values():
             record.setdefault("数据日期", today)
 
-        from ..utils.json_cache import write_json_cache
+        from ..utils.json_cache import read_json_cache, write_json_cache
+
+        expected_codes = list(self.DOMESTIC_INDEXES)  # type: ignore[attr-defined]
+        missing_codes = [code for code in expected_codes if code not in results]
+
+        # 部分成功时不能用残缺结果覆盖原本完整的缓存：
+        # 没抓到的指数沿用上一份缓存里的记录（保持它自己的数据日期，不伪装成今天），
+        # 缺哪几个同时写进 缺失指数，task-status 直接读得到。
+        carried_codes: list[str] = []
+        previous = read_json_cache(self.domestic_cache_file)  # type: ignore[attr-defined]
+        previous_indexes = previous.get("指数数据") if isinstance(previous, dict) else None
+        if results and isinstance(previous_indexes, dict):
+            for code in missing_codes:
+                prev_record = previous_indexes.get(code)
+                if isinstance(prev_record, dict) and prev_record.get("current_price"):
+                    results[code] = dict(prev_record)
+                    carried_codes.append(code)
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _names(codes: list[str]) -> dict[str, str]:
+            return {code: self.DOMESTIC_INDEXES.get(code, code) for code in codes}  # type: ignore[attr-defined]
+
+        if not results:
+            # 一个指数都没抓到：保留盘上的上一份可用数据，不写空文件覆盖它。
+            logger.warning(
+                "国内指数全部抓取失败，保留 cache/domestic_indexes.json 中原有数据，缺失: %s",
+                "、".join(missing_codes),
+            )
+            return {
+                "指数数据": {},
+                "total": 0,
+                "更新时间": now_str,
+                "抓取状态": "失败",
+                "缺失指数": expected_codes,
+                "缺失指数名称": _names(expected_codes),
+            }
 
         cache_data = {
             "指数数据": results,
             "total": len(results),
-            "更新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "更新时间": now_str,
+            # 完整 / 部分（部分时缺失的已用上一份数据补上，见 沿用上次数据）
+            "抓取状态": "完整" if not missing_codes else "部分",
+            "缺失指数": missing_codes,
+            "缺失指数名称": _names(missing_codes),
+            "沿用上次数据": carried_codes,
         }
+
+        if missing_codes:
+            logger.warning(
+                "国内指数部分抓取成功：%s 个更新，缺失 %s（其中 %s 已沿用上一份数据）",
+                len(results) - len(carried_codes),
+                "、".join(f"{_names(missing_codes)[code]}({code})" for code in missing_codes),
+                len(carried_codes),
+            )
 
         # 以前这里只有 return，没有写盘，cache/domestic_indexes.json 从未生成，
         # 实时盈亏的国内指数涨跌项和 task-status 的国内指数一行都读不到数据。

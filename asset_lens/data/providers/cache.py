@@ -3,7 +3,6 @@ Provider Cache System - 数据源缓存系统
 支持多级缓存策略，减少外部 API 调用
 """
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -16,6 +15,46 @@ from typing import Any
 from .cache_models import DEFAULT_CACHE_CONFIG, CacheConfig, CacheEntry, CacheLevel
 
 logger = logging.getLogger(__name__)
+
+
+def _atomic_write_json(file_path: Path, data: Any) -> None:
+    """原子写入 JSON 文件
+
+    先写到同目录的临时文件，flush + fsync 后再用 os.replace 覆盖目标文件。
+    进程被强杀（如任务超时 timeout）时，目标文件要么是旧内容，
+    要么是完整的新内容，不会留下半截 JSON。
+
+    Args:
+        file_path: 目标文件路径（父目录不存在时自动创建）
+        data: 要序列化的数据
+
+    Raises:
+        OSError: 创建临时文件、写入或替换失败
+        TypeError, ValueError: 数据不可 JSON 序列化
+    """
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(file_path.parent), prefix=f".{file_path.name}.", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+
+        # mkstemp 创建的文件权限是 0600，恢复为常规缓存文件权限
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, file_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
 
 __all__ = [
     "DEFAULT_CACHE_CONFIG",
@@ -132,8 +171,7 @@ class FileCache:
                 return None
 
             entry.hits += 1
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(entry.to_dict(), f, ensure_ascii=False, indent=2)
+            _atomic_write_json(file_path, entry.to_dict())
 
             return entry
         except (json.JSONDecodeError, OSError, ValueError) as e:
@@ -150,8 +188,7 @@ class FileCache:
             ttl=ttl,
         )
 
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(entry.to_dict(), f, ensure_ascii=False, indent=2)
+        _atomic_write_json(file_path, entry.to_dict())
 
     def delete(self, key: str) -> bool:
         """删除缓存"""
@@ -409,26 +446,10 @@ class UnifiedCache:
             },
             **data,
         }
-        tmp_path: Path | None = None
         try:
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=str(file_path.parent), prefix=f".{file_path.name}.", suffix=".tmp")
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(cache_data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-
-            # mkstemp 创建的文件权限是 0600，恢复为常规缓存文件权限
-            os.chmod(tmp_path, 0o644)
-            os.replace(tmp_path, file_path)
-            tmp_path = None
+            _atomic_write_json(file_path, cache_data)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
             logger.warning(f"保存缓存文件失败 {filename}: {e}")
-        finally:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink()
 
     def load_file(self, filename: str, max_age: int | None = None) -> dict[str, Any] | None:
         """
