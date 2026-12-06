@@ -47,6 +47,16 @@ RUN uv sync --frozen --no-dev --no-install-package nvidia-nccl-cu12 \
  && rm -rf /app/.venv/lib/python*/site-packages/nvidia \
  && rm -rf /root/.cache/uv
 
+# akshare 的 fund_open_fund_info_em 用 py_mini_racer 跑 JS 解码东方财富页面（基金净值、
+# 债券、可转债等接口都走这条路）。py_mini_racer 0.6.0 在 aarch64 上装出来的库名是
+# armlibmini_racer.glibc.so，而它的加载器只按 "libmini_racer.<libc>.so" 找 ⇒ 缺这个别名时
+# 每晚的基金净值步骤都报 "Native library not available"，每日任务恒为 rc=1。
+# 这里按平台补一个同架构副本；x86_64 上 sdist 本来就给对的文件名，条件不成立即跳过。
+RUN d="$(ls -d /app/.venv/lib/python*/site-packages/py_mini_racer)" \
+ && if [ ! -e "$d/libmini_racer.glibc.so" ] && [ -e "$d/armlibmini_racer.glibc.so" ]; then \
+        cp "$d/armlibmini_racer.glibc.so" "$d/libmini_racer.glibc.so"; \
+    fi
+
 ENV PATH="/app/.venv/bin:$PATH"
 
 # 与 docker-compose.yml 的卷挂载一一对应，避免挂载时以 root 自动创建目录。
