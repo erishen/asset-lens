@@ -289,6 +289,9 @@ class TestFetchPortfolioFundQuotes:
             mock_fetcher.fetch_multiple_funds = MagicMock(
                 return_value={"000001": {"code": "000001", "current_nav": 1.5}}
             )
+            # 匹配路径会调 resolve_fund_code（契约：(code, name) 或 None）；整体 patch
+            # 后若不显式设置，MagicMock 默认返回值无法被 2-元解包。返回 None = 无匹配。
+            mock_fetcher.resolve_fund_code = MagicMock(return_value=None)
 
             from asset_lens.data.fund_fetcher import fetch_portfolio_fund_quotes
 
