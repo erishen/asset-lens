@@ -3,6 +3,7 @@ Provider Cache System - 数据源缓存系统
 支持多级缓存策略，减少外部 API 调用
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -50,10 +51,8 @@ def _atomic_write_json(file_path: Path, data: Any) -> None:
         tmp_path = None
     finally:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            except OSError:
-                pass
 
 
 __all__ = [

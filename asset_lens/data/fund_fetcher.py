@@ -339,7 +339,7 @@ class FundDataFetcher(FetcherCacheMixin):
         return {
             code: fund_name
             for code, fund_name in zip(
-                df["基金代码"].astype(str), df["基金简称"].astype(str)
+                df["基金代码"].astype(str), df["基金简称"].astype(str), strict=True
             )
             if code in wanted
         }
@@ -440,7 +440,7 @@ class FundDataFetcher(FetcherCacheMixin):
         index: dict[str, list[tuple[str, str]]] = {}
         names = df["基金简称"].astype(str).tolist()
         codes = df["基金代码"].astype(str).tolist()
-        for fund_name, code in zip(names, codes):
+        for fund_name, code in zip(names, codes, strict=True):
             index.setdefault(_normalize_fund_name(fund_name)[0], []).append((fund_name, code))
 
         self._fund_name_index = index
