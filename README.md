@@ -98,6 +98,28 @@ asset-lens/
 
 ---
 
+## 基金持仓分析（`scripts/fund_holding_analysis.py`）
+
+分析**持有的基金**重仓股 → 合并看**重复持仓**（同一股票被 ≥2 只基金持有）。
+
+```bash
+# 分析当前持有基金的重仓股 + 重复报告（默认排除债券/货币/商品）
+python scripts/fund_holding_analysis.py --analyze
+python scripts/fund_holding_analysis.py --analyze --min-ratio 0   # 含低股票仓位增强基金
+python scripts/fund_holding_analysis.py --list                    # 列出持有基金
+python scripts/fund_holding_analysis.py --detail 020220           # 单只基金持仓明细
+```
+
+- **输入**：`ts-demo/data/money_csv_*/投资产品-表格 1.csv`（最新快照；平台列是**金额**，
+  基金代码按名称关键词从 `config/fund_stock_codes.json` 匹配）。
+- **输出**：`output/fund_analysis/my_fund_holding_analysis.json`（gitignored，含
+  `duplicate_stocks` = 被 ≥2 只基金持有的股票，同基金多账户已去重）+ 控制台表格。
+- **数据源**：东方财富 F10 基金季报（**最新季度** top10；需 `Referer` 头）。
+- **诚实披露**：重仓股为季度披露（滞后 1-3 个月）；主动基金重仓=基金经理选择非指数成分；
+  权重=占各基金净值%，**跨基金不可直接加总**（规模不同）；不构成投资建议。
+
+---
+
 ## Quantitative Toolkit (`quant`)
 
 A dependency-light quantitative layer (only numpy / scipy / pandas) for portfolio risk and optimization.

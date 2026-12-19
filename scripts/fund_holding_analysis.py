@@ -89,41 +89,90 @@ def load_investment_products() -> list[dict[str, Any]]:
             ]
 
             # 提取基金代码和平台
+            # 平台列两种语义: 旧格式=基金代码(5-6位数字), 新格式=金额(浮点, 如 14246.00)
+            # 只有像代码的才填 product["代码"]; 金额列不填, 由 get_fund_products 用名称匹配
             fund_code = ""
             platform = ""
             for plat_col in platform_columns:
                 if plat_col in header:
                     code = product.get(plat_col, "").strip()
-                    if code and code != "," and code != " ":
+                    if not code or code in (",", " "):
+                        continue
+                    if code.isdigit() and len(code) in (5, 6):
                         fund_code = code
                         platform = plat_col
                         break
 
-            # 如果找到了基金代码，添加到产品信息中
-            if fund_code:
-                product["代码"] = fund_code
-                product["平台A"] = platform
-            else:
-                # 如果没有找到基金代码，跳过这个产品
-                continue
-
+            # 无论有无平台代码都保留产品（新格式靠名称匹配代码, 不因金额列丢弃）
+            product["代码"] = fund_code
+            product["平台A"] = platform
             products.append(product)
 
     return products
 
 
+_FUND_CONFIG_CACHE: dict | None = None
+
+
+def _fund_config() -> dict:
+    """加载 fund_stock_codes.json（基金名称关键词→代码映射），带缓存。"""
+    global _FUND_CONFIG_CACHE
+    if _FUND_CONFIG_CACHE is None:
+        cfg_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "config", "fund_stock_codes.json")
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                _FUND_CONFIG_CACHE = json.load(f)
+        except Exception:
+            _FUND_CONFIG_CACHE = {"funds": [], "stocks": []}
+    return _FUND_CONFIG_CACHE
+
+
+# 手动补充: config keywords 未覆盖但已确认代码的基金（自用, 非公开敏感）
+_FUND_CODE_OVERRIDE = {
+    "摩根港股红利指数A": "005051",
+}
+
+
+def match_fund_code(name: str) -> str:
+    """用名称关键词匹配基金代码（ts-demo 投资产品 CSV 平台列是金额, 非代码）。
+
+    优先 override, 再 config keywords; 返回 "" 表示未匹配。
+    """
+    name = name or ""
+    for kw, code in _FUND_CODE_OVERRIDE.items():
+        if kw in name:
+            return code
+    for f in _fund_config().get("funds", []):
+        for kw in f.get("keywords", []):
+            kw = kw.strip()
+            if kw and kw in name:
+                return f.get("code", "")
+    return ""
+
+
+# ts-demo 投资产品类型的股票相关分类（含定投/美元/股息基金; 债/货币/理财/固收由 analyze 层过滤）
+_STOCK_FUND_TYPES = {"基金", "混合", "股票", "指数", "债券", "ETF",
+                     "定投基金", "美元基金（美元）", "债券基金（美元）", "股息基金（港元）"}
+
+
 def get_fund_products() -> list[dict[str, Any]]:
-    """筛选基金类型产品"""
+    """筛选基金类型产品。
+
+    平台列现为**金额**（非代码），基金代码改用名称关键词匹配（fund_stock_codes.json）;
+    匹配不到则回退平台列（旧格式兼容）。类型含定投/美元/股息基金（原只认 6 类）。
+    """
     products = load_investment_products()
 
     fund_products = []
     for p in products:
         product_type = p.get("类型", "")
         name = p.get("名称", "")
-        code = p.get("代码", "")
+        platform_code = p.get("代码", "")
+        # 名称关键词匹配优先; 平台列现为金额(非代码), 仅当 6 位纯数字才回退(旧格式兼容)
+        code = match_fund_code(name) or (platform_code if len(platform_code) == 6 and platform_code.isdigit() else "")
 
-        # 筛选基金类型
-        if product_type in ["基金", "混合", "股票", "指数", "债券", "ETF"]:
+        if product_type in _STOCK_FUND_TYPES:
             fund_products.append(
                 {
                     "type": product_type,
@@ -303,6 +352,72 @@ def normalize_stock_code(code: str) -> str:
     return code
 
 
+def _guess_market(code: str) -> str:
+    """按代码形态猜市场。注: QDII 中 6 位数字可能是海外股(如韩股 000660), 调用方须知悉。"""
+    if re.fullmatch(r"\d{6}", code):
+        return "A股"
+    if re.fullmatch(r"\d{5}", code):
+        return "港股"
+    if re.fullmatch(r"[A-Za-z.]+", code):
+        return "美股/海外"
+    return "其他"
+
+
+def parse_holdings_table(html: str) -> list[dict[str, Any]]:
+    """从 F10 jjcc HTML 解析**最新季度**股票投资明细（行级, 兼容 A股/QDII/港股/美股）。
+
+    F10 返回多个季度表（新→旧），只取第一个表=最新季度。
+    每行 td 顺序: [序号, 代码, 名称, 最新价, 涨跌幅, 资讯, 占净值比, 持股数, 市值]。
+    修复旧 pattern 正则解析不了 QDII(代码为 5 位/字母) 的问题。
+    """
+    tables = re.findall(r"<table[^>]*>.*?</table>", html, re.DOTALL)
+    if not tables:
+        return []
+    rows = re.findall(r"<tr>(.*?)</tr>", tables[0], re.DOTALL)
+    holdings: list[dict[str, Any]] = []
+    for row in rows:
+        cells = [re.sub(r"<[^>]+>", "", c).strip()
+                 for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)]
+        if len(cells) < 8:
+            continue
+        code_cell, name_cell, ratio_cell = cells[1], cells[2], cells[6]
+        if not name_cell or not ratio_cell.endswith("%"):
+            continue
+        try:
+            ratio = float(ratio_cell.rstrip("%"))
+        except ValueError:
+            continue
+        holdings.append({"code": code_cell, "name": name_cell, "ratio": ratio,
+                         "market": _guess_market(code_cell)})
+    return holdings
+
+
+def merge_duplicates(funds_holdings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """合并多只基金的重仓股 → 每只股票被几只基金持有（重复优先）。
+
+    Args:
+        funds_holdings: [{"name","code","holdings":[{code,name,ratio}]}, ...]
+    Returns:
+        按被持基金数降序的股票列表, 每项含 funds=[{fund,code,ratio}], 同基金多账户已去重。
+    """
+    merged: dict[tuple, dict[str, Any]] = {}
+    for f in funds_holdings:
+        fcode = f.get("code", "")
+        for s in f.get("holdings", []):
+            key = (s["code"], s["name"])
+            entry = merged.setdefault(key, {
+                "code": s["code"], "name": s["name"], "market": s.get("market", "其他"),
+                "funds": [], "max_ratio": 0.0,
+            })
+            existing = next((x for x in entry["funds"] if x["code"] == fcode), None)
+            if existing:
+                existing["ratio"] = max(existing["ratio"], s["ratio"])
+            else:
+                entry["funds"].append({"fund": f.get("name", ""), "code": fcode, "ratio": s["ratio"]})
+            entry["max_ratio"] = max(entry["max_ratio"], s["ratio"])
+    return sorted(merged.values(), key=lambda v: (-len(v["funds"]), -v["max_ratio"]))
+
+
 def fetch_fund_holdings_eastmoney(fund_code: str) -> dict[str, Any] | None:
     """从东方财富API获取基金持仓数据
 
@@ -312,84 +427,34 @@ def fetch_fund_holdings_eastmoney(fund_code: str) -> dict[str, Any] | None:
     - ETF联接基金
     - 指数基金
     """
-    url = f"http://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={fund_code}&topline=10&rt=0.123456"
+    url = f"https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={fund_code}&topline=10&rt=0.123456"
 
     try:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+            url, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                # 东财 F10 现在要求 Referer, 缺它返回 404
+                "Referer": "https://fundf10.eastmoney.com/",
+            }
         )
 
         with urllib.request.urlopen(req, timeout=10) as response:
-            html = response.read().decode("utf-8")
+            html = response.read().decode("utf-8", "ignore")
 
             if "暂无数据" in html or len(html) < 100:
                 return None
 
-            seen_stocks: dict[str, dict[str, Any]] = {}
-
-            pattern1 = r"<td><a href='//quote\.eastmoney\.com/unify/r/[01]\.(\d{6})'>(\d{6})</a></td><td class='tol'><a[^>]*>([^<]+)</a></td>.*?<td class='tor'>([\d.]+)%</td>"
-            matches1 = re.findall(pattern1, html, re.DOTALL)
-
-            for match in matches1:
-                stock_code = normalize_stock_code(match[1])
-                stock_name = match[2].strip()
-                ratio = float(match[3])
-
-                if stock_code and stock_code not in seen_stocks:
-                    seen_stocks[stock_code] = {"code": stock_code, "name": stock_name, "ratio": ratio}
-
-            pattern3 = r"<td[^>]*>(\d{6})</td>\s*<td[^>]*>([^<]+)</td>.*?<td[^>]*>([\d.]+)%</td>"
-            matches3 = re.findall(pattern3, html, re.DOTALL)
-
-            for match in matches3:
-                stock_code = normalize_stock_code(match[0])
-                stock_name = match[1].strip()
-                ratio = float(match[2])
-
-                if stock_code and stock_code not in seen_stocks and stock_code.isdigit():
-                    seen_stocks[stock_code] = {"code": stock_code, "name": stock_name, "ratio": ratio}
-
-            pattern4 = r"<td[^>]*>(\d{5})\.(\w+)</td>\s*<td[^>]*>([^<]+)</td>.*?<td[^>]*>([\d.]+)%</td>"
-            matches4 = re.findall(pattern4, html, re.DOTALL)
-
-            for match in matches4:
-                market = match[0]
-                stock_code = match[1]
-                stock_name = match[2].strip()
-                ratio = float(match[3])
-                full_code = f"{market}.{stock_code}"
-
-                if full_code not in seen_stocks:
-                    seen_stocks[full_code] = {
-                        "code": full_code,
-                        "name": stock_name,
-                        "ratio": ratio,
-                        "market": "港股" if market == "01" else "美股" if market == "02" else "其他",
-                    }
-
-            pattern7 = r"<span data-texch='[^']*'>(\d+)</span></td><td[^>]*><span>([^<]+)</span></td>.*?<td[^>]*>([\d.]+)%</td>"
-            matches7 = re.findall(pattern7, html, re.DOTALL)
-
-            for match in matches7:
-                stock_code = normalize_stock_code(match[0])
-                stock_name = match[1].strip()
-                ratio = float(match[2])
-
-                if stock_code and stock_code not in seen_stocks:
-                    seen_stocks[stock_code] = {"code": stock_code, "name": stock_name, "ratio": ratio, "market": "海外"}
-
-            holdings = list(seen_stocks.values())
+            holdings = parse_holdings_table(html)
+            if not holdings:
+                return None
             total_stock_ratio = sum(h["ratio"] for h in holdings)
 
-            if holdings:
-                return {
-                    "code": fund_code,
-                    "holdings": holdings,
-                    "stock_count": len(holdings),
-                    "total_stock_ratio": total_stock_ratio,
-                }
-
-            return None
+            return {
+                "code": fund_code,
+                "holdings": holdings,
+                "stock_count": len(holdings),
+                "total_stock_ratio": total_stock_ratio,
+            }
 
     except Exception:
         return None
@@ -409,35 +474,24 @@ def fetch_etf_connect_holdings(fund_code: str, fund_name: str) -> dict[str, Any]
     """
 
     try:
-        url = f"http://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={fund_code}&topline=10&rt=0.123456"
+        url = f"https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={fund_code}&topline=10&rt=0.123456"
 
         req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+            url, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                "Referer": "https://fundf10.eastmoney.com/",
+            }
         )
 
         with urllib.request.urlopen(req, timeout=10) as response:
-            html = response.read().decode("utf-8")
+            html = response.read().decode("utf-8", "ignore")
 
             if "暂无数据" in html or len(html) < 100:
                 return None
 
-            seen_stocks: dict[str, dict[str, Any]] = {}
-
-            etf_pattern = r"<td[^>]*>(\d{6})</td>\s*<td[^>]*>([^<]+)</td>.*?<td[^>]*>([\d.]+)%</td>"
-            etf_matches = re.findall(etf_pattern, html, re.DOTALL)
-
-            for match in etf_matches:
-                etf_code = match[0]
-                etf_name = match[1].strip()
-                ratio = float(match[2])
-
-                if etf_code not in seen_stocks:
-                    seen_stocks[etf_code] = {"code": etf_code, "name": etf_name, "ratio": ratio, "market": "ETF"}
-
-            if seen_stocks:
-                holdings = list(seen_stocks.values())
+            holdings = parse_holdings_table(html)
+            if holdings:
                 total_stock_ratio = sum(h["ratio"] for h in holdings)
-
                 return {
                     "code": fund_code,
                     "holdings": holdings,
@@ -536,8 +590,14 @@ def analyze_my_fund_holdings(min_stock_ratio: float = 20.0, exclude_bond: bool =
         if not fund_code:
             continue
 
-        if exclude_bond and fund_type == "债券":
+        # 债券/固收类: type 含"债" 或名称含"债券/债"（覆盖"债券基金（美元）"等新类型）
+        if exclude_bond and ("债" in fund_type or "债券" in fund_name or "债基" in fund_type):
             console.print(f"  [dim]⏭️ {fund_name} ({fund_code}) - 债券类型，跳过[/dim]")
+            continue
+
+        # 货币/现金类（含美元货币基金）
+        if any(k in fund_name for k in ["货币", "现金"]):
+            console.print(f"  [dim]⏭️ {fund_name} ({fund_code}) - 货币/现金，跳过[/dim]")
             continue
 
         fund_name.lower()
@@ -553,7 +613,8 @@ def analyze_my_fund_holdings(min_stock_ratio: float = 20.0, exclude_bond: bool =
         holdings_data = fetch_fund_holdings_eastmoney(fund_code)
 
         if holdings_data and holdings_data.get("holdings"):
-            all_fund_holdings.append(holdings_data)
+            # 加 name 供 merge_duplicates 使用（同基金多账户去重靠 code）
+            all_fund_holdings.append({**holdings_data, "name": fund_name})
             total_stock_ratio = holdings_data.get("total_stock_ratio", 0)
             fund_stock_ratios.append(
                 {
@@ -599,6 +660,24 @@ def analyze_my_fund_holdings(min_stock_ratio: float = 20.0, exclude_bond: bool =
                         stock_summary[stock_code]["fund_ratios"].append((fund_name, ratio))
         else:
             pass
+
+    # ---- 重复持仓报告（同一股票被 ≥2 只基金持有; 同基金多账户已去重）----
+    duplicate_stocks = merge_duplicates(all_fund_holdings)
+    dup = [d for d in duplicate_stocks if len(d["funds"]) >= 2]
+    if dup:
+        console.print("\n[bold cyan]🔁 重复持仓股票（被 ≥2 只基金持有）[/bold cyan]")
+        dup_table = Table(title=f"重复持仓（{len(dup)} 只, 同基金多账户已去重）", show_lines=False)
+        dup_table.add_column("代码", style="cyan", width=8)
+        dup_table.add_column("名称", style="white", width=10)
+        dup_table.add_column("市场", style="magenta", width=8)
+        dup_table.add_column("基金数", justify="center", style="yellow", width=6)
+        dup_table.add_column("最大权重", justify="right", style="green", width=8)
+        dup_table.add_column("基金明细", style="white", width=60)
+        for d in dup[:30]:
+            fund_str = " | ".join(f"{x['fund'][:10]} {x['ratio']}%" for x in d["funds"])
+            dup_table.add_row(str(d["code"]), d["name"][:8], d.get("market", ""),
+                              str(len(d["funds"])), f"{d['max_ratio']:.2f}%", fund_str[:60])
+        console.print(dup_table)
 
     if not high_ratio_funds:
         console.print(f"[red]❌ 没有找到股票仓位 >= {min_stock_ratio}% 的基金[/red]")
@@ -736,6 +815,12 @@ def analyze_my_fund_holdings(min_stock_ratio: float = 20.0, exclude_bond: bool =
         ],
         "fund_holdings": all_fund_holdings,
         "fund_stock_ratios": fund_stock_ratios,
+        # 重复持仓: 同一股票被 ≥2 只基金持有（同基金多账户已去重; 权重=占各基金净值%, 不可跨基金加总）
+        "duplicate_stocks": [d for d in duplicate_stocks if len(d["funds"]) >= 2],
+        "disclaimer": (
+            "重仓股为季度披露(滞后1-3个月); 主动基金重仓=基金经理选择非指数成分; "
+            "权重=占各自基金净值%, 跨基金不可直接加总; 不构成投资建议"
+        ),
     }
 
     with open(f"{output_dir}/my_fund_holding_analysis.json", "w", encoding="utf-8") as f:
