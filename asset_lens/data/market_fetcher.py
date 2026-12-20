@@ -4,7 +4,8 @@
 在 make analyze / CLI analyze 时调用 update_market_env()：
 抓取 auto=true 的市场指标（十年国债、沪深300估值、金价），
 更新 data/market_env.json（仅覆盖 auto=true 的字段，保留手动维护字段），
-供 Web 组合配置页读取。失败时静默回退，不中断分析主流程。
+供 Web 组合配置页读取。抓取失败时**保留旧值但显式标记 stale**，不再静默——
+消费方（如 autogen-pse prepare）据此告警，避免把过期值（如议息后未刷新）当现值。
 """
 
 import asyncio
@@ -18,6 +19,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 MARKET_ENV_FILE = Path(__file__).resolve().parent / "market_env.json"
+
+# auto 指标上次成功抓取日期超过该天数即视为过期（FOMC 约每 6 周一次，
+# 45 天足够跨过至少一次议息；抓取长期失败也会落到这里）。
+STALE_DAYS = 45
 
 _ZH_DATE_RE = re.compile(r"(\d{4})年(\d{2})月(\d{2})日")
 
@@ -230,40 +235,73 @@ def update_market_env(verbose: bool = False) -> dict:
         except Exception:
             pass
 
-    updated = []
-    failed = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    updated: list[str] = []
+    failed: list[str] = []
     for key in auto_keys:
         if key in results:
             try:
                 ind[key]["value"] = float(results[key]["value"])
-                if results[key].get("date") and results[key]["date"] != "auto":
-                    ind[key]["source"] = f"{ind[key].get('source', '').split('（')[0]}（{results[key]['date']} 自动抓取）"
+                cap = results[key].get("date")
+                if cap and cap != "auto":
+                    ind[key]["captured_at"] = cap
+                    ind[key]["source"] = (
+                        f"{ind[key].get('source', '').split('（')[0]}（{cap} 自动抓取）"
+                    )
+                else:
+                    ind[key].setdefault("captured_at", today)
+                # 成功刷新 → 清除过期标记
+                ind[key].pop("stale", None)
+                ind[key].pop("stale_age_days", None)
                 updated.append(key)
             except (TypeError, ValueError) as e:
                 logger.warning("指标 %s 写入失败: %s", key, e)
                 failed.append(key)
         else:
+            # 抓取失败：保留旧值，但标 stale（不再静默当现值用）
             failed.append(key)
 
-    if updated:
-        today = datetime.now().strftime("%Y-%m-%d")
-        env["data_date"] = today
-        env["updated_at"] = today
+    # 过期判定：本轮失败的，或历史 captured_at 过旧的，都标 stale（并记录距上次抓取天数）
+    for key in auto_keys:
+        cap = str(ind[key].get("captured_at", "") or "")
+        age = None
+        if cap:
+            try:
+                age = (datetime.strptime(today, "%Y-%m-%d") - datetime.strptime(cap, "%Y-%m-%d")).days
+            except ValueError:
+                age = None
+        failed_this_round = key not in updated
+        if failed_this_round or (age is not None and age > STALE_DAYS):
+            ind[key]["stale"] = True
+            if age is not None:
+                ind[key]["stale_age_days"] = age
+        else:
+            ind[key].pop("stale", None)
+            ind[key].pop("stale_age_days", None)
+    stale = [k for k in auto_keys if ind[k].get("stale")]
+
+    # 只要本轮有成功、或有 stale 标记变化，就落盘（哪怕一个值都没更新，也要把 stale 写进去）
+    if updated or stale:
+        if updated:
+            env["data_date"] = today
+            env["updated_at"] = today
         try:
             with open(MARKET_ENV_FILE, "w", encoding="utf-8") as f:
                 json.dump(env, f, ensure_ascii=False, indent=2)
         except OSError as e:
             logger.warning("market_env.json 写入失败: %s", e)
-            return {"updated": [], "failed": auto_keys, "updated_at": ""}
+            return {"updated": updated, "failed": failed, "stale": stale, "updated_at": env.get("updated_at", "")}
 
     if verbose:
-        print(f"📈 市场环境指标更新: 成功 {len(updated)} 个, 失败 {len(failed)} 个")
+        print(f"📈 市场环境指标更新: 成功 {len(updated)} 个, 失败 {len(failed)} 个, 标记过期 {len(stale)} 个")
         for k in updated:
             print(f"   ✓ {k} = {ind[k]['value']}")
         for k in failed:
-            print(f"   ✗ {k}（保留原值）")
+            print(f"   ✗ {k}（保留旧值{'，已标 stale' if k in stale else ''}）")
+        for k in stale:
+            print(f"   ⏳ {k} 过期标记: stale_age_days={ind[k].get('stale_age_days', '未知')} 现值={ind[k].get('value')}")
 
-    return {"updated": updated, "failed": failed, "updated_at": env.get("updated_at", "")}
+    return {"updated": updated, "failed": failed, "stale": stale, "updated_at": env.get("updated_at", "")}
 
 
 if __name__ == "__main__":
