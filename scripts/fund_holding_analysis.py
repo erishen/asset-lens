@@ -15,39 +15,46 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
+from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(_REPO_ROOT, ".env"))
+sys.path.insert(0, _REPO_ROOT)
 
 logger = logging.getLogger(__name__)
 
 
 def load_investment_products() -> list[dict[str, Any]]:
     """从投资产品CSV中加载所有产品"""
-    # 首先尝试从 ts-demo/data/latest_money_csv 目录加载
-    ts_demo_data_path = "../ts-demo/data"
+    # 首先尝试从 REAL_DATA_PATH（默认 data/real）下的最新 money_csv 目录加载
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    real_data_path = os.getenv("REAL_DATA_PATH", "data/real")
+    if not os.path.isabs(real_data_path):
+        real_data_path = os.path.join(repo_root, real_data_path)
 
     # 查找最新的 money_csv 目录
     money_csv_dirs = []
-    if os.path.exists(ts_demo_data_path):
-        for item in os.listdir(ts_demo_data_path):
-            if item.startswith("money_csv_") and os.path.isdir(os.path.join(ts_demo_data_path, item)):
+    csv_path = None
+    if os.path.exists(real_data_path):
+        for item in os.listdir(real_data_path):
+            if item.startswith("money_csv_") and os.path.isdir(os.path.join(real_data_path, item)):
                 money_csv_dirs.append(item)
 
     if money_csv_dirs:
         # 按日期排序，取最新的
         money_csv_dirs.sort(reverse=True)
         latest_dir = money_csv_dirs[0]
-        csv_path = os.path.join(ts_demo_data_path, latest_dir, "投资产品-表格 1.csv")
+        csv_path = os.path.join(real_data_path, latest_dir, "投资产品-表格 1.csv")
 
         if os.path.exists(csv_path):
-            logger.info("从 ts-demo 加载投资产品数据: %s", csv_path)
+            logger.info("从 REAL_DATA_PATH 加载投资产品数据: %s", csv_path)
         else:
-            logger.warning("ts-demo 中未找到投资产品文件，尝试其他路径")
+            logger.warning("REAL_DATA_PATH 中未找到投资产品文件，尝试其他路径")
             csv_path = None
 
-    # 如果 ts-demo 中没有找到，回退到原来的逻辑
+    # 如果 REAL_DATA_PATH 中没有找到，回退到原来的逻辑
     if not csv_path or not os.path.exists(csv_path):
         data_mode = os.getenv("DATA_MODE", "sample")
 
@@ -70,22 +77,12 @@ def load_investment_products() -> list[dict[str, Any]]:
             values = line.strip().split(",")
             product = dict(zip(header, values, strict=True))
 
-            # 适配ts-demo的CSV格式：基金代码在各个平台列中
-            # 平台列：微信,中金,支付宝,富途,招商,港招,交通,浦发,建设,中信,民生,工商,中银
+            # 平台列由 CSV 表头决定（不硬编码账户/机构名）：旧格式=基金代码(5-6位)，
+            # 新格式=金额（浮点）；只有像代码的才填 product["代码"]。
             platform_columns = [
-                "微信",
-                "中金",
-                "支付宝",
-                "富途",
-                "招商",
-                "港招",
-                "交通",
-                "浦发",
-                "建设",
-                "中信",
-                "民生",
-                "工商",
-                "中银",
+                c
+                for c in header
+                if c.lstrip("\ufeff") not in {"类型", "名称", "风险", "代码", "到期时间", "平台A"}
             ]
 
             # 提取基金代码和平台
@@ -135,7 +132,7 @@ _FUND_CODE_OVERRIDE = {
 
 
 def match_fund_code(name: str) -> str:
-    """用名称关键词匹配基金代码（ts-demo 投资产品 CSV 平台列是金额, 非代码）。
+    """用名称关键词匹配基金代码（REAL_DATA_PATH 投资产品 CSV 平台列是金额, 非代码）。
 
     优先 override, 再 config keywords; 返回 "" 表示未匹配。
     """
@@ -151,7 +148,7 @@ def match_fund_code(name: str) -> str:
     return ""
 
 
-# ts-demo 投资产品类型的股票相关分类（含定投/美元/股息基金; 债/货币/理财/固收由 analyze 层过滤）
+# 投资产品类型的股票相关分类（含定投/美元/股息基金; 债/货币/理财/固收由 analyze 层过滤）
 _STOCK_FUND_TYPES = {"基金", "混合", "股票", "指数", "债券", "ETF",
                      "定投基金", "美元基金（美元）", "债券基金（美元）", "股息基金（港元）"}
 

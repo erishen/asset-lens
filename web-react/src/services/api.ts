@@ -8,6 +8,7 @@ import type {
   QuantOptimizeResponse,
   QuantSimulateResponse,
   QuantMpcResponse,
+  FundHoldingsAnalysis,
 } from '../types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
@@ -71,6 +72,15 @@ export const fixedIncomeApi = {
   getRiskView: async (): Promise<FixedIncomeRiskView> => {
     const response = await api.get<FixedIncomeRiskView>('/api/fixed-income/risk-view');
     return response.data;
+  },
+};
+
+export const fundHoldingsApi = {
+  getAnalysis: async (): Promise<FundHoldingsAnalysis> => {
+    const { data } = await api.get<FundHoldingsAnalysis>('/api/fund-holdings', {
+      timeout: 60000,
+    });
+    return data;
   },
 };
 

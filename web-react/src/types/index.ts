@@ -217,3 +217,41 @@ export interface QuantMpcResponse {
   recent_steps: QuantMpcStep[];
   meta: QuantMeta;
 }
+
+// ---- 基金持仓分析（重仓股 / 重复持仓）----
+
+export interface FundHoldingStock {
+  code: string;
+  name: string;
+  ratio: number; // 占该基金净值 %
+  market?: string;
+}
+
+export interface FundHoldingEntry {
+  name: string;
+  code: string;
+  holdings: FundHoldingStock[];
+  stock_count?: number;
+  total_stock_ratio?: number;
+}
+
+export interface DuplicateStock {
+  code: string;
+  name: string;
+  market: string;
+  max_ratio: number;
+  funds: { fund: string; code: string; ratio: number }[];
+}
+
+export interface FundHoldingsAnalysis {
+  ok: boolean;
+  analyze_time?: string;
+  fund_count?: number;
+  stock_count?: number;
+  duplicate_stocks?: DuplicateStock[];
+  fund_holdings?: FundHoldingEntry[];
+  fund_stock_ratios?: { name: string; code: string; stock_ratio: number; stock_count: number; type: string }[];
+  disclaimer?: string;
+  error?: string;
+  hint?: string;
+}

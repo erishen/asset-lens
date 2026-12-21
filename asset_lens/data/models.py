@@ -176,7 +176,7 @@ class InvestmentProduct:
             return Platform.OTHER
 
     def to_dict(self) -> dict[str, Any]:
-        """转换为字典（与 ts-demo 格式一致）"""
+        """转换为字典（与外部记账数据格式一致）"""
         result = {
             "名称": self.name,
             "类型": self.investment_type.value,

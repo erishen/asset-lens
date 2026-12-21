@@ -1,6 +1,6 @@
 """
 中国节假日和工作日判断模块
-与 ts-demo 的 holidays.ts 保持一致
+与外部记账系统的节假日定义保持一致
 """
 
 import logging

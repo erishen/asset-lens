@@ -275,7 +275,7 @@ class SoldInvestmentAnalyzer:
 
     def get_top_performers(self, details: list[SoldInvestmentDetail], top_n: int = 3) -> list[SoldInvestmentDetail]:
         """
-        获取表现最好的产品（按年化收益率排序，与 ts-demo 保持一致）
+        获取表现最好的产品（按年化收益率排序，与外部记账口径保持一致）
 
         Args:
             details: 已卖出投资明细列表

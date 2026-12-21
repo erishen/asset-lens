@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-同步 ts-demo 真实数据到 asset-lens
+同步本地真实数据到 asset-lens（来源由 REAL_DATA_PATH 指定）
 
 用法:
     python scripts/sync_data.py              # 同步所有数据
@@ -11,8 +11,13 @@
 import argparse
 import filecmp
 import logging
+import os
 import shutil
 from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 logger = logging.getLogger(__name__)
 
@@ -23,15 +28,16 @@ def get_project_root() -> Path:
     return script_dir.parent
 
 
-def get_ts_demo_root() -> Path:
-    """获取 ts-demo 项目根目录"""
-    project_root = get_project_root()
-    return project_root.parent / "ts-demo"
+def get_source_root() -> Path:
+    """获取数据来源根目录（REAL_DATA_PATH，默认仓库内 data/real）"""
+    raw = os.getenv("REAL_DATA_PATH", "data/real")
+    path = Path(raw)
+    return path if path.is_absolute() else get_project_root() / path
 
 
-def get_source_dirs(ts_demo_root: Path) -> list[Path]:
-    """获取 ts-demo 中的所有数据目录"""
-    data_dir = ts_demo_root / "data"
+def get_source_dirs(source_root: Path) -> list[Path]:
+    """获取 REAL_DATA_PATH 中的所有数据目录（REAL_DATA_PATH 本身即数据根目录）"""
+    data_dir = source_root
     if not data_dir.exists():
         return []
 
@@ -114,14 +120,14 @@ def sync_all_data(dry_run: bool = False, latest_only: bool = False) -> list[dict
         同步结果列表
     """
     project_root = get_project_root()
-    ts_demo_root = get_ts_demo_root()
+    source_root = get_source_root()
     target_base = project_root / "data" / "real"
 
-    if not ts_demo_root.exists():
-        logger.error("ts-demo 项目不存在: %s", ts_demo_root)
+    if not source_root.exists():
+        logger.error("数据源目录不存在: %s", source_root)
         return []
 
-    source_dirs = get_source_dirs(ts_demo_root)
+    source_dirs = get_source_dirs(source_root)
 
     if not source_dirs:
         logger.error("未找到任何数据目录")
@@ -192,7 +198,7 @@ def print_results(results: list[dict], dry_run: bool = False):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="同步 ts-demo 真实数据到 asset-lens",
+        description="同步本地真实数据到 asset-lens（来源由 REAL_DATA_PATH 指定）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:

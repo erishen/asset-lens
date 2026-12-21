@@ -12,8 +12,10 @@ from rich.table import Table
 
 
 def _get_data_dirs() -> list[Path]:
-    ts_demo_data_dir = Path("../ts-demo/data")
-    ts_demo_backup_dir = Path("../ts-demo/data/backup")
+    from asset_lens.config import config
+
+    real_data_dir = Path(config.real_data_path)
+    real_data_backup_dir = real_data_dir / "backup"
 
     data_dirs = []
     seen_names = set()
@@ -26,8 +28,8 @@ def _get_data_dirs() -> list[Path]:
                 data_dirs.append(d)
                 seen_names.add(d.name)
 
-    _scan_dir(ts_demo_data_dir)
-    _scan_dir(ts_demo_backup_dir)
+    _scan_dir(real_data_dir)
+    _scan_dir(real_data_backup_dir)
 
     if len(data_dirs) < 2:
         real_dir = Path("data") / "real"
@@ -214,7 +216,7 @@ def _exclude_from_trend(info: dict) -> bool:
 
 
 def _show_trend_analysis(console: Console, data_dirs: list[Path], before: str | None, after: str | None):
-    """显示所有时间点的收益率趋势分析（类似 ts-demo npm run compare）"""
+    """显示所有时间点的收益率趋势分析（类似外部记账 compare 视图）"""
     console.print("\n[bold blue]📅 所有时间点收益趋势分析[/bold blue]")
     console.print("─" * 80)
     console.print(

@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     joinquant_password: str | None = Field(default=None, description="JoinQuant 密码")
 
     sample_data_path: str = Field(default="data/sample_data", description="示例数据路径")
-    real_data_path: str = Field(default="../ts-demo/data", description="真实数据路径")
+    real_data_path: str = Field(default="data/real", description="真实数据路径（环境变量 REAL_DATA_PATH）")
     output_path: str = Field(default="output", description="输出路径")
     cache_path: str = Field(default="cache", description="缓存路径")
     config_path: str = Field(default="config", description="配置路径")
@@ -359,7 +359,7 @@ class AssetLensConfig:
         """
         获取最新的数据目录（用于 real 模式）
         获取格式：data/real/money_csv_YYYYMMDD 或 data/real/money_YYYYMMDD
-        或 ../ts-demo/data/money_csv_YYYYMMDD
+        或 REAL_DATA_PATH/money_csv_YYYYMMDD（由环境变量指定）
         """
         if not self.is_real_mode:
             return self.data_path

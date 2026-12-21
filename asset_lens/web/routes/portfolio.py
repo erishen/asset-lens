@@ -42,7 +42,7 @@ def _load_portfolio_with_returns():
     """
     加载投资组合并现算每产品收益率（与 `make analyze` / `make calculate` 同口径）。
 
-    1. CSVParser.load_data() 读取 ts-demo 宽表 CSV
+    1. CSVParser.load_data() 读取外部宽表 CSV
     2. InvestmentCalculator.calculate_product_returns 现算 return_rate / annual_return
     3. Portfolio 汇总 total_value / total_initial / total_profit / overall_return_rate
        （总收益 = Σ(当前金额 - 初始金额) × 汇率，非手填"收益金额"列）

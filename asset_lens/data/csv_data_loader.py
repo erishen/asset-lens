@@ -79,7 +79,7 @@ class CSVDataLoaderMixin:
 
         if config.is_real_mode:
             data_dirs_to_search = [
-                config.project_root / ".." / "ts-demo" / "data",
+                config.real_data_path,
                 config.project_root / "data" / "real",
             ]
 

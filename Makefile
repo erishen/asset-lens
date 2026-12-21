@@ -189,7 +189,7 @@ help: ## 显示帮助信息
 	@echo "    make show-config      显示当前配置"
 	@echo ""
 	@echo "  🔄 数据同步:"
-	@echo "    make sync-data        同步 ts-demo 所有数据到 asset-lens"
+	@echo "    make sync-data        同步本地快照数据到 asset-lens"
 	@echo "    make sync-data-latest 只同步最新数据"
 	@echo "    make sync-data-preview 预览同步内容（不实际执行）"
 	@echo ""
@@ -693,6 +693,16 @@ ifndef CODES
 endif
 	@echo "📊 获取基金净值..."
 	$(PY) fetch-fund $(CODES)
+
+.PHONY: fund-analysis
+fund-analysis: ## 基金持仓分析：重仓股 + 重复持仓（读最新本地快照 + 东财 F10 季报）
+	@echo "📊 基金持仓分析（东方财富 F10 重仓股, 最新季度）..."
+	@echo "   输出: output/fund_analysis/my_fund_holding_analysis.json（含 duplicate_stocks 重复持仓）"
+	@if [ -x .venv/bin/python ]; then \
+		.venv/bin/python scripts/fund_holding_analysis.py --analyze --min-ratio 0; \
+	else \
+		python scripts/fund_holding_analysis.py --analyze --min-ratio 0; \
+	fi
 
 .PHONY: search-fund
 search-fund: ## 搜索基金（make search-fund KEYWORD="沪深300"）
@@ -1401,13 +1411,13 @@ backup: ## 备份数据库文件
 # 数据同步
 # ============================================
 .PHONY: sync-data
-sync-data: ## 同步 ts-demo 真实数据到 asset-lens
-	@echo "🔄 同步 ts-demo 数据..."
+sync-data: ## 同步本地真实数据到 asset-lens
+	@echo "🔄 同步本地数据..."
 	uv run python scripts/sync_data.py
 
 .PHONY: sync-data-latest
-sync-data-latest: ## 只同步最新的 ts-demo 数据
-	@echo "🔄 同步最新 ts-demo 数据..."
+sync-data-latest: ## 只同步最新的本地快照数据
+	@echo "🔄 同步最新本地数据..."
 	uv run python scripts/sync_data.py --latest
 
 .PHONY: sync-data-preview

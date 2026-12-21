@@ -1,6 +1,6 @@
 """
 收益率计算报告生成器
-模仿 ts-demo 的 npm run calculate 输出格式
+按外部记账 calculate 输出格式
 """
 
 from decimal import Decimal
@@ -47,7 +47,7 @@ class CalculateReportGenerator:
             for p in portfolio.products
             if p.investment_type != InvestmentType.OTHER and p.current_amount and p.current_amount > Decimal("0")
         ]
-        # 总投资金额不包含利息（与 ts-demo 保持一致）
+        # 总投资金额不包含利息（与外部记账口径保持一致）
         total_investment = sum(
             (p.current_amount or Decimal("0")) * (p.usd_rate or usd_rate)
             if p.investment_type in [InvestmentType.US_STOCK, InvestmentType.USD_FUND]

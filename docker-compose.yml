@@ -14,9 +14,10 @@ services:
       - PYTHONUNBUFFERED=1
       - ASSET_LENS_ENV=production
       - TZ=Asia/Shanghai
-      # 真实数据模式：数据源在 ts-demo 项目（宿主 ../ts-demo/data，挂载到容器 /app/ts-demo/data）
+      # 真实数据模式：宿主数据源由 REAL_DATA_HOST_PATH 指定（默认 ./data/real），
+      # 挂载到容器 /app/data/real；容器内 REAL_DATA_PATH 固定用该路径。
       - DATA_MODE=real
-      - REAL_DATA_PATH=ts-demo/data
+      - REAL_DATA_PATH=data/real
 
     volumes:
       - ./cache:/app/cache
@@ -24,7 +25,7 @@ services:
       - ./logs:/app/logs
       - ./reports:/app/reports
       - ./config:/app/config
-      - ../ts-demo/data:/app/ts-demo/data
+      - ${REAL_DATA_HOST_PATH:-./data/real}:/app/data/real
 
     # 宿主端口取 >10000 的高位端口，避开 180xx/190xx 上其他项目占用的段。
     # 容器内仍为 8000；如需改宿主端口，只改冒号左侧。
@@ -69,7 +70,7 @@ services:
       - ASSET_LENS_ENV=production
       - TZ=Asia/Shanghai
       - DATA_MODE=real
-      - REAL_DATA_PATH=ts-demo/data
+      - REAL_DATA_PATH=data/real
       # 单次尝试的 wall-clock 上限与心跳判定窗口；scripts/scheduler_loop.sh 与
       # scripts/scheduler_health.sh 读同一组变量，改这里两边自动一致。
       # 900s 的依据：实测正常长跑 632s（11-30）、780s（12-02，含上游 429 限流重试），
@@ -82,7 +83,7 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./reports:/app/reports
-      - ../ts-demo/data:/app/ts-demo/data
+      - ${REAL_DATA_HOST_PATH:-./data/real}:/app/data/real
       # 排程循环脚本（墙钟轮询 / 只在成功时写完成标记 / 失败有限重试）
       - ./scripts:/app/scripts:ro
 

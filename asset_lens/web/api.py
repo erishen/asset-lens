@@ -149,6 +149,7 @@ from .routes import (
     compare_router,
     equity_router,
     fixed_income_router,
+    fund_holdings_router,
     market_router,
     ml_router,
     portfolio_router,
@@ -178,6 +179,7 @@ app.include_router(recommendation_router)
 app.include_router(stock_pool_router)
 app.include_router(report_router)
 app.include_router(dashboard_router)
+app.include_router(fund_holdings_router)
 app.include_router(ml_router)
 app.include_router(chat_router)
 app.include_router(wealth_router)

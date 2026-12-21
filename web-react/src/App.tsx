@@ -12,6 +12,7 @@ import { RiskChart } from './components/RiskChart';
 import { MarketPage } from './components/MarketPage';
 import { AnalysisPage } from './components/AnalysisPage';
 import { FixedIncomeRiskPage } from './components/FixedIncomeRiskPage';
+import { FundHoldingsPage } from './components/FundHoldingsPage';
 import { GuidePage } from './components/GuidePage';
 import { useTheme } from './context/ThemeContext';
 import './App.css';
@@ -21,6 +22,7 @@ type TabType =
   | 'portfolio'
   | 'strategies'
   | 'risk'
+  | 'funds'
   | 'market'
   | 'analysis'
   | 'fixed-income'
@@ -154,6 +156,8 @@ function App() {
         );
       case 'fixed-income':
         return <FixedIncomeRiskPage />;
+      case 'funds':
+        return <FundHoldingsPage />;
       case 'guide':
         return <GuidePage />;
       case 'market':
@@ -212,6 +216,12 @@ function App() {
               onClick={() => switchTab('risk')}
             >
               风险管理
+            </button>
+            <button
+              className={`nav-btn ${currentTab === 'funds' ? 'active' : ''}`}
+              onClick={() => switchTab('funds')}
+            >
+              基金持仓
             </button>
             <button
               className={`nav-btn ${currentTab === 'market' ? 'active' : ''}`}

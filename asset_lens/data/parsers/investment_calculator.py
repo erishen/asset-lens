@@ -96,7 +96,7 @@ class InvestmentCalculator:
         transactions: list[dict], start_date, current_amount, total_days: int, interest_payment: Decimal | None = None
     ) -> list[dict]:
         """
-        计算现金流（使用 days360 计算天数，与 ts-demo 一致）
+        计算现金流（使用 days360 计算天数，与外部记账口径一致）
         Args:
             transactions: 交易记录列表
             start_date: 开始日期

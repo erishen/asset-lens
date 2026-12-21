@@ -7,6 +7,7 @@ from .chat import router as chat_router
 from .compare import router as compare_router
 from .equity import router as equity_router
 from .fixed_income import router as fixed_income_router
+from .fund_holdings import router as fund_holdings_router
 from .market import router as market_router
 from .ml import router as ml_router
 from .portfolio import router as portfolio_router
@@ -28,6 +29,7 @@ __all__ = [
     "compare_router",
     "equity_router",
     "fixed_income_router",
+    "fund_holdings_router",
     "market_router",
     "ml_router",
     "portfolio_router",
