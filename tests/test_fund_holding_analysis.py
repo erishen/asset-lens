@@ -100,9 +100,37 @@ def test_match_fund_code_override():
     assert fha.match_fund_code("摩根港股红利指数A") == "005051"
 
 
-def test_match_fund_code_config_keyword():
+def test_match_fund_code_config_keyword(monkeypatch):
+    """名称关键词命中 config 映射。
+
+    映射来源是 config/fund_stock_codes.json，属个人数据、不入库，CI 上没有
+    这个文件（_fund_config 会退化成空表）。这里注入固定映射，别让测试依赖
+    本机有没有那份私有配置——那正是它之前在 CI 上红的原因。
+    """
+    monkeypatch.setattr(fha, "_FUND_CONFIG_CACHE", {
+        "funds": [
+            {"code": "018044", "keywords": ["天弘纳斯达克100", "纳斯达克100指数"]},
+            {"code": "020220", "keywords": ["国联安沪深300指数增强"]},
+        ],
+        "stocks": [],
+    })
     assert fha.match_fund_code("天弘纳斯达克100指数（QDII）C") == "018044"
     assert fha.match_fund_code("国联安沪深300指数增强A") == "020220"
+
+
+def test_match_fund_code_real_config_is_readable(monkeypatch):
+    """有真实配置文件时应能被 _fund_config 读成 {code, keywords} 结构。
+
+    只在本机存在该文件时验证读取路径本身；CI 上跳过，不制造假红。
+    """
+    cfg = os.path.join(HERE, "..", "config", "fund_stock_codes.json")
+    if not os.path.exists(cfg):
+        pytest.skip("本机无 config/fund_stock_codes.json（不入库）")
+    monkeypatch.setattr(fha, "_FUND_CONFIG_CACHE", None)
+    loaded = fha._fund_config()
+    assert isinstance(loaded, dict) and "funds" in loaded
+    for fund in loaded["funds"]:
+        assert "code" in fund and isinstance(fund.get("keywords"), list)
 
 
 def test_match_fund_code_unknown():
