@@ -21,12 +21,71 @@ class TestTimeoutContext:
             result = 1 + 1
         assert result == 2
 
-    def test_timeout_context_timeout(self):
-        """测试超时"""
-        import time
+    def test_timeout_context_timeout(self, monkeypatch):
+        """信号到达时必须抛 TimeoutError。
 
-        with pytest.raises(TimeoutError), timeout_context(1, "测试超时"):
-            time.sleep(2)
+        这里不等真实 alarm：原写法 time.sleep(2) 依赖内核按时投递 SIGALRM，
+        在信号被屏蔽或被测试框架占用的环境里会假失败。改成截获安装的
+        handler 并手动调用一次，精确复现「内核把 SIGALRM 送进来」这一事件，
+        结论与时钟无关。
+        """
+        import signal
+
+        installed = {}
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+            return signal.SIG_DFL
+
+        monkeypatch.setattr(signal, "signal", fake_signal)
+        with pytest.raises(TimeoutError, match="测试超时"):
+            with timeout_context(1, "测试超时"):
+                installed[signal.SIGALRM](signal.SIGALRM, None)
+
+    def test_timeout_context_accepts_fractional_seconds(self, monkeypatch):
+        """小数秒要能落到 setitimer（alarm 只吃整数）。"""
+        import signal
+
+        seen = []
+        monkeypatch.setattr(signal, "signal", lambda sig, h: signal.SIG_DFL)
+        monkeypatch.setattr(
+            signal, "setitimer", lambda which, secs: (seen.append(secs) or (0.0, 0.0))
+        )
+        with timeout_context(0.5):
+            pass
+        assert seen[0] == 0.5
+
+    def test_timeout_context_restores_outer_timer(self, monkeypatch):
+        """嵌套退出后恢复外层剩余时间，不能无条件清零。"""
+        import signal
+
+        seq = []
+        monkeypatch.setattr(signal, "signal", lambda sig, h: signal.SIG_DFL)
+        monkeypatch.setattr(
+            signal, "setitimer", lambda which, secs: (seq.append(secs) or (3.0, 0.0))
+        )
+        with timeout_context(1):
+            pass
+        # 安装 1s（同时得知外层还剩 3s）→ 退出先清 0 → 再恢复 3.0
+        assert seq == [1, 0, 3.0]
+
+    def test_timeout_context_degrades_in_non_main_thread(self):
+        """非主线程装不了信号处理器：应降级执行，而不是抛 ValueError。"""
+        import threading
+
+        box = {}
+
+        def worker():
+            try:
+                with timeout_context(1):
+                    box["value"] = 42
+            except BaseException as exc:  # 这里就是要证明不会抛
+                box["error"] = repr(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        assert box == {"value": 42}
 
 
 class TestFundDataFetcher:

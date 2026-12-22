@@ -48,30 +48,45 @@ def _normalize_fund_name(name: str) -> tuple[str, str]:
 
 
 @contextmanager
-def timeout_context(seconds: int, message: str = "操作超时"):
+def timeout_context(seconds: float, message: str = "操作超时"):
     """
-    超时上下文管理器（使用 signal.alarm，仅限 Unix/macOS）
+    超时上下文管理器（基于 SIGALRM / setitimer，仅限 Unix/macOS）
+
+    三点约定：
+    1. 只在主线程安装信号处理器。非主线程（线程池 worker、后台任务）装不了
+       signal handler，这里降级为"不设超时、照常执行"并留一条 warning，
+       而不是让 signal.signal 抛 ValueError 把调用方带崩。
+    2. 可嵌套。退出时恢复外层定时器的剩余时间，而不是无条件 alarm(0)，
+       否则内层退出会把外层的超时一起清掉。
+    3. 用 setitimer 而不是 alarm，支持小数秒。
 
     Args:
-        seconds: 超时秒数
+        seconds: 超时秒数（支持小数）
         message: 超时消息
     """
     import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        logger.warning(
+            "timeout_context 在非主线程被调用，SIGALRM 不可用，本次不做超时保护"
+        )
+        yield
+        return
 
     def _timeout_handler(signum, frame):
         raise TimeoutError(message)
 
     old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
-    signal.alarm(seconds)
+    # setitimer 返回 (上次剩余秒数, 上次间隔秒数)，据此恢复外层定时器
+    prev_remaining, _prev_interval = signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         yield
-    except TimeoutError:
-        raise
-    except (ValueError, RuntimeError, OSError) as e:
-        logger.debug(f"忽略异常: {e}")
-        raise
     finally:
-        signal.alarm(0)
+        # 先清掉本次定时器，再把外层剩余时间装回去
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if prev_remaining > 0:
+            signal.setitimer(signal.ITIMER_REAL, prev_remaining)
         signal.signal(signal.SIGALRM, old_handler)
 
 
