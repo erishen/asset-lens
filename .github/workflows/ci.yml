@@ -46,7 +46,19 @@ jobs:
 
     - name: Run tests
       run: |
-        uv run pytest tests/ -v --cov=asset_lens --cov-report=xml --cov-report=html
+        set -o pipefail
+        uv run pytest tests/ -v --cov=asset_lens --cov-report=xml --cov-report=html 2>&1 | tee pytest.log
+
+    # Log bodies need an authenticated token to read, so a failing run is opaque
+    # to anyone auditing CI from outside. Re-publish the failing test ids as
+    # check-run annotations, which are readable on a public repo without auth.
+    - name: Surface pytest failures as annotations
+      if: failure()
+      run: |
+        test -f pytest.log || exit 0
+        grep -E "^(FAILED|ERROR) " pytest.log | head -20 | while read -r line; do
+          echo "::error title=pytest::${line}"
+        done
 
     - name: Upload coverage
       uses: codecov/codecov-action@v4
