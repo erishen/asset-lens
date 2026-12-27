@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "个人资产分析系统 - 投资组合分析、股票基金查询、策略筛选、自动化监控"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11.5,<3.14"
 authors = [
     {name = "asset-lens team"}
 ]
@@ -62,6 +62,7 @@ dependencies = [
     "fastapi>=0.100.0",
     "uvicorn>=0.23.0",
     "akshare",
+    "soupsieve>=4.0.0",
 ]
 
 [project.optional-dependencies]
